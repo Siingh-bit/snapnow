@@ -8256,6 +8256,302 @@ revoke all on function public.admin_todo() from public, anon;
 grant execute on function public.admin_todo() to authenticated;
 -- <<< 8y owner only
 
+-- >>> 8y2 access
+-- ============================================================
+-- 8y2. ACCESS — THE OWNER DECIDES WHO SEES AND DOES WHAT
+--     One owner (prathmeshsingh99@gmail.com, locked — there can only be one) always has everything.
+--     For every other staff role (super admin, admin, manager) the owner ticks what that role may
+--     open and do. Each tick is enforced here in the database, so it holds even if someone calls
+--     the database directly. Defaults = exactly what each role could do before. Safe to re-run:
+--     the owner's ticks are never overwritten.
+-- ============================================================
+
+-- the list of things that can be allowed, and who has them by default
+create or replace function public._access_catalog()
+returns table (perm text, roles text[]) language sql immutable
+as $$ values
+  ('company',       array['super_admin']),
+  ('safety',        array['super_admin']),
+  ('activity',      array['super_admin']),
+  ('team',          array['super_admin']),
+  ('people',        array['super_admin','admin']),
+  ('edit_people',   array['super_admin','admin']),
+  ('accounts',      array['super_admin']),
+  ('remind',        array['super_admin','admin']),
+  ('photographers', array['super_admin','admin','manager']),
+  ('id_docs',       array['super_admin','admin']),
+  ('approve',       array['super_admin','admin']),
+  ('shoots',        array['super_admin','admin','manager']),
+  ('cities',        array['super_admin','admin','manager']),
+  ('chats',         array['super_admin','admin']),
+  ('money',         array['super_admin','admin']),
+  ('money_actions', array['super_admin','admin']),
+  ('finance',       array['super_admin']),
+  ('insights',      array['super_admin']),
+  ('grow',          array['super_admin'])
+$$;
+
+create table if not exists public.staff_access (
+  role       text not null check (role in ('super_admin','admin','manager')),
+  perm       text not null,
+  changed_at timestamptz not null default now(),
+  changed_by uuid,
+  primary key (role, perm)
+);
+create table if not exists public.staff_access_known (perm text primary key, added_at timestamptz not null default now());
+alter table public.staff_access enable row level security;
+alter table public.staff_access_known enable row level security;
+revoke all on public.staff_access, public.staff_access_known from anon, authenticated;
+
+-- defaults only for things the owner hasn't seen yet (their ticks are never reset)
+insert into public.staff_access (role, perm)
+  select r, c.perm from public._access_catalog() c, unnest(c.roles) r
+   where not exists (select 1 from public.staff_access_known k where k.perm = c.perm)
+  on conflict do nothing;
+insert into public.staff_access_known (perm) select perm from public._access_catalog() on conflict do nothing;
+
+-- who is signed in, ignoring any temporary lift inside an allowed action
+create or replace function public._real_staff_role()
+returns text language sql stable security definer set search_path = public
+as $$ select role from public.staff where id = auth.uid() and status = 'active' limit 1 $$;
+
+create or replace function public.is_owner()
+returns boolean language sql stable security definer set search_path = public
+as $$ select exists (select 1 from public.staff s where s.id = auth.uid() and s.status = 'active' and public.is_owner_email(s.email)) $$;
+
+create or replace function public.staff_can(p text)
+returns boolean language sql stable security definer set search_path = public
+as $$ select public.is_owner()
+          or exists (select 1 from public.staff_access a where a.role = public._real_staff_role() and a.perm = p) $$;
+
+create or replace function public._user_can(u uuid, p text)
+returns boolean language sql stable security definer set search_path = public
+as $$ select exists (select 1 from public.staff s where s.id = u and s.status = 'active'
+                       and (public.is_owner_email(s.email) or exists (select 1 from public.staff_access a where a.role = s.role and a.perm = p))) $$;
+
+create or replace function public._need(p text)
+returns void language plpgsql stable security definer set search_path = public
+as $$
+begin
+  if public.snappro_system() then return; end if;
+  if not public.staff_can(p) then
+    raise exception 'You don''t have access to this. Ask the owner to allow it in Access.';
+  end if;
+end $$;
+revoke all on function public._need(text) from public, anon;
+grant execute on function public._need(text) to authenticated;
+
+-- Inside an allowed action the database treats the person as able to do it (snappro.role_as, set only by
+-- the access wrappers below and only for that call). Everyone else sees their real role.
+create or replace function public.staff_role()
+returns text language sql stable security definer set search_path = public
+as $$ select case when r is null then null else coalesce(nullif(current_setting('snappro.role_as', true), ''), r) end
+     from (select public._real_staff_role() r) x $$;
+
+-- money is shown to whoever the owner allows to see money
+create or replace function public._money_ok() returns boolean language sql stable security definer set search_path = public
+as $$ select public.staff_can('money') $$;
+
+-- refunds and storage clean-up (Edge Functions ask the database who may do them)
+create or replace function public.pay_staff_role(p_user uuid)
+returns text language sql stable security definer set search_path = public
+as $$ select case when s.role is null then null
+                  when public._user_can(p_user, 'money_actions') then case when s.role = 'super_admin' then 'super_admin' else 'admin' end
+                  else 'manager' end
+     from (select (select role from public.staff where id = p_user and status = 'active') role) s $$;
+
+-- wrap every staff function with its access check
+do $$
+declare
+  m jsonb := '{
+    "admin_health":["company","act"], "admin_usage":["company","act"], "admin_system_health":["company","act"], "admin_compliance":["company","act"],
+    "admin_media_status":["company","act"], "admin_push_health":["company","act"], "admin_switch_media_domain":["company","act"],
+    "admin_kpis":["company","view"], "admin_series":["company","view"], "admin_report":["company","view"],
+    "admin_trust":["safety","act"], "admin_report_action":["safety","act"], "admin_data_quality":["safety","act"], "admin_deletions":["safety","act"],
+    "admin_audit_log":["activity","act"],
+    "resend_staff_invite":["team","act"], "invite_email_ready":["team","act"], "invite_email_status":["team","act"],
+    "admin_set_user_status":["accounts","act"], "admin_delete_account":["accounts","act"],
+    "admin_users":["people","act"], "admin_person_record":["people","act"],
+    "admin_edit_person":["edit_people","act"],
+    "admin_remind_photographers":["remind","act"],
+    "admin_incomplete_photographers":["photographers","view"], "admin_scorecard":["photographers","view"],
+    "set_photographer_approval":["approve","act"], "kyc_review":["approve","act"], "admin_gear_check":["approve","act"],
+    "admin_detail":["shoots","view"], "admin_booking":["shoots","view"], "admin_timeline":["shoots","view"], "admin_find_booking":["shoots","view"],
+    "admin_city_board":["cities","view"], "admin_city_people":["cities","view"], "admin_add_contact_note":["cities","view"], "admin_follow_ups_due":["cities","view"],
+    "admin_chat":["chats","act"],
+    "admin_payouts":["money","view"], "admin_payout_detail":["money","view"], "admin_find_payout":["money","view"],
+    "admin_mark_payout":["money_actions","act"], "admin_pay":["money_actions","act"], "admin_payout_hold":["money_actions","act"],
+    "admin_payout_release":["money_actions","act"], "admin_payout_remind_upi":["money_actions","act"], "admin_refund_none":["money_actions","act"],
+    "admin_finance":["finance","act"], "admin_finance_pack":["finance","act"], "admin_commission_overview":["finance","act"], "admin_set_commission":["finance","act"],
+    "admin_set_pg_commission":["finance","act"], "admin_offers_overview":["finance","act"], "admin_offer_save":["finance","act"], "admin_offer_grant":["finance","act"],
+    "admin_set_storage_plans":["finance","act"],
+    "admin_customers":["insights","act"], "admin_leads":["insights","act"], "admin_referrals":["insights","act"], "admin_referral_save":["insights","act"],
+    "admin_referral_action":["insights","act"], "admin_cohorts":["insights","act"], "admin_ops":["insights","act"],
+    "admin_marketing":["grow","act"], "admin_marketing_roi":["grow","act"], "admin_spend_save":["grow","act"], "admin_spend_delete":["grow","act"],
+    "admin_segments":["grow","act"], "admin_segment_people":["grow","act"], "admin_broadcast":["grow","act"], "admin_broadcast_history":["grow","act"], "admin_map":["grow","act"]
+  }';
+  fns record; inner_name text; callargs text; lift text; call_part text; decl text;
+begin
+  for fns in select p.oid, p.proname, p.pronargs, p.proretset, pg_get_function_identity_arguments(p.oid) ia,
+                    pg_get_function_arguments(p.oid) fa, pg_get_function_result(p.oid) res, p.prosrc
+               from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+              where n.nspname = 'public' and m ? p.proname loop
+    continue when fns.prosrc like '%public._need(%';                       -- already done
+    if fns.prosrc like '%_super_only()%' then
+      inner_name := '_su_' || fns.proname;                                  -- the owner-only wrapper already moved the real body
+    else
+      inner_name := '_pm_' || fns.proname;
+      execute format('drop function if exists public.%I(%s)', inner_name, fns.ia);
+      execute format('alter function public.%I(%s) rename to %I', fns.proname, fns.ia, inner_name);
+    end if;
+    execute format('revoke all on function public.%I(%s) from public, anon, authenticated', inner_name, fns.ia);
+    select coalesce(string_agg('$' || g, ', '), '') into callargs from generate_series(1, fns.pronargs) g;
+    -- "act": allowed means allowed. "view": money inside is shown only to people allowed to see money.
+    lift := case when m->fns.proname->>1 = 'view' then 'case when public.staff_can(''money'') then ''super_admin'' else ''manager'' end' else '''super_admin''' end;
+    decl := '';
+    if fns.proretset then
+      call_part := format('return query select * from public.%I(%s);', inner_name, callargs);
+    elsif fns.res = 'void' then
+      call_part := format('perform public.%I(%s);', inner_name, callargs);
+    else
+      decl := format('_r %s;', fns.res);
+      call_part := format('_r := public.%I(%s);', inner_name, callargs);
+    end if;
+    execute format('create or replace function public.%I(%s) returns %s language plpgsql security definer set search_path = public as $w$
+      declare _prev text := current_setting(''snappro.role_as'', true); %s
+      begin
+        perform public._need(%L);
+        perform set_config(''snappro.role_as'', %s, true);
+        %s
+        perform set_config(''snappro.role_as'', coalesce(_prev, ''''), true);
+        %s
+      end $w$',
+      fns.proname, fns.fa, fns.res, decl, m->fns.proname->>0, lift, call_part,
+      case when fns.proretset or fns.res = 'void' then 'return;' else 'return _r;' end);
+    execute format('revoke all on function public.%I(%s) from public, anon', fns.proname, fns.ia);
+    execute format('grant execute on function public.%I(%s) to authenticated', fns.proname, fns.ia);
+  end loop;
+end $$;
+
+-- the "Verified" switch on a photographer follows "Approve photographers" too
+do $$
+declare d text; old text := 'can_verify boolean := coalesce(public.staff_role() in (''super_admin'',''admin''), false)';
+begin
+  select pg_get_functiondef('public.photographer_guard()'::regprocedure) into d;
+  if position(old in d) > 0 then execute replace(d, old, 'can_verify boolean := public.staff_can(''approve'')'); end if;
+end $$;
+
+-- tables the admin reads directly follow the same ticks
+drop policy if exists profiles_staff_read on public.profiles;
+create policy profiles_staff_read on public.profiles for select to authenticated using (public.staff_can('people'));
+drop policy if exists photographers_staff_update on public.photographers;
+create policy photographers_staff_update on public.photographers for update to authenticated using (public.staff_can('approve')) with check (public.staff_can('approve'));
+drop policy if exists messages_staff_read on public.messages;
+create policy messages_staff_read on public.messages for select to authenticated using (public.staff_can('chats'));
+drop policy if exists payments_staff_read on public.payments;
+create policy payments_staff_read on public.payments for select to authenticated using (public.staff_can('money'));
+drop policy if exists refunds_staff_read on public.refunds;
+create policy refunds_staff_read on public.refunds for select to authenticated using (public.staff_can('money'));
+drop policy if exists payment_events_staff_read on public.payment_events;
+create policy payment_events_staff_read on public.payment_events for select to authenticated using (public.staff_can('money'));
+drop policy if exists payout_staff_read on public.photographer_payout;
+create policy payout_staff_read on public.photographer_payout for select to authenticated using (public.staff_can('money'));
+drop policy if exists storage_orders_read on public.storage_orders;
+create policy storage_orders_read on public.storage_orders for select to authenticated using (photographer_id = auth.uid() or public.staff_can('money'));
+drop policy if exists audit_read on public.admin_audit;
+create policy audit_read on public.admin_audit for select to authenticated using (public.staff_can('activity'));
+drop policy if exists kyc_own_read on public.photographer_kyc;
+create policy kyc_own_read on public.photographer_kyc for select to authenticated using (id = auth.uid() or public.staff_can('id_docs'));
+drop policy if exists deletions_staff_read on public.account_deletions;
+create policy deletions_staff_read on public.account_deletions for select to authenticated using (public.staff_can('safety'));
+drop policy if exists customer_upi_read on public.customer_upi;
+create policy customer_upi_read on public.customer_upi for select to authenticated using (id = auth.uid() or public.staff_can('money'));
+drop policy if exists identity_own_update on public.photographer_identity;
+create policy identity_own_update on public.photographer_identity for update to authenticated
+  using (id = auth.uid() or public.staff_can('approve')) with check (id = auth.uid() or public.staff_can('approve'));
+drop policy if exists staff_super_insert on public.staff;
+create policy staff_super_insert on public.staff for insert to authenticated with check (public.staff_can('team'));
+drop policy if exists staff_super_update on public.staff;
+create policy staff_super_update on public.staff for update to authenticated using (public.staff_can('team')) with check (public.staff_can('team'));
+drop policy if exists staff_super_delete on public.staff;
+create policy staff_super_delete on public.staff for delete to authenticated using (public.staff_can('team') and id <> auth.uid());
+drop policy if exists invites_super_all on public.staff_invites;
+create policy invites_super_all on public.staff_invites for all to authenticated using (public.staff_can('team')) with check (public.staff_can('team'));
+drop policy if exists "snappro kyc admin read" on storage.objects;
+create policy "snappro kyc admin read" on storage.objects for select to authenticated
+  using (bucket_id = 'kyc' and public.staff_can('id_docs'));
+
+-- "Needs you now" on Home: only what this person is allowed to work on
+create or replace function public.admin_todo()
+returns jsonb language plpgsql stable security definer set search_path = public
+as $$
+declare role text := public._real_staff_role(); money boolean := public.staff_can('money');
+begin
+  if role is null then raise exception 'Staff only'; end if;
+  return jsonb_build_object(
+    'photographers_pending', case when public.staff_can('photographers') then (select count(*) from public.photographers where approval_status = 'pending') end,
+    'kyc_submitted', case when public.staff_can('id_docs') then (select count(*) from public.photographer_kyc where status = 'submitted') end,
+    'reports_open', case when public.staff_can('safety') then (select count(*) from public.user_reports where status in ('open','reviewing')) end,
+    'refunds_due', case when money then (select count(*) from public.payments where refund_status in ('refund_due','refund_failed')) end,
+    'balances_due', case when money then (select count(*) from public.bookings where balance_status = 'due') end,
+    'payouts_due', case when money then public._owed_total('ready') end,
+    'now_open_requests', case when public.staff_can('shoots') then (select count(*) from public.requests where status = 'broadcasting' and expires_at > now()) end,
+    'role', role);
+end $$;
+revoke all on function public.admin_todo() from public, anon;
+grant execute on function public.admin_todo() to authenticated;
+
+-- what the signed-in staff member may do (the admin shows only these pages and buttons)
+create or replace function public.my_access()
+returns jsonb language plpgsql stable security definer set search_path = public
+as $$
+declare r text := public._real_staff_role();
+begin
+  if r is null then raise exception 'Staff only'; end if;
+  return jsonb_build_object('owner', public.is_owner(), 'role', r,
+    'perms', case when public.is_owner() then (select jsonb_agg(perm) from public._access_catalog())
+                  else coalesce((select jsonb_agg(perm order by perm) from public.staff_access where role = r), '[]') end);
+end $$;
+revoke all on function public.my_access() from public, anon;
+grant execute on function public.my_access() to authenticated;
+
+-- the Access page (owner only)
+create or replace function public.admin_access()
+returns jsonb language plpgsql stable security definer set search_path = public
+as $$
+begin
+  if not public.is_owner() then raise exception 'Only the owner can open Access.'; end if;
+  return jsonb_build_object(
+    'owner_email', (select email from public.staff where public.is_owner_email(email) limit 1),
+    'roles', (select jsonb_object_agg(rr, coalesce((select jsonb_agg(perm order by perm) from public.staff_access a where a.role = rr), '[]'))
+                from unnest(array['super_admin','admin','manager']) rr),
+    'defaults', (select jsonb_object_agg(perm, to_jsonb(roles)) from public._access_catalog()),
+    'staff', (select coalesce(jsonb_agg(jsonb_build_object('email', s.email, 'name', s.name, 'role', s.role, 'status', s.status, 'owner', public.is_owner_email(s.email)) order by public.is_owner_email(s.email) desc, s.role, s.email), '[]') from public.staff s),
+    'changed', (select coalesce(jsonb_agg(jsonb_build_object('at', a.at, 'details', a.details) order by a.at desc), '[]')
+                  from (select * from public.admin_audit where action = 'access_changed' order by at desc limit 20) a));
+end $$;
+revoke all on function public.admin_access() from public, anon;
+grant execute on function public.admin_access() to authenticated;
+
+create or replace function public.admin_access_set(p_role text, p_perm text, p_on boolean)
+returns jsonb language plpgsql security definer set search_path = public
+as $$
+begin
+  if not public.is_owner() then raise exception 'Only the owner can change access.'; end if;
+  if p_role not in ('super_admin','admin','manager') then raise exception 'Unknown role'; end if;
+  if not exists (select 1 from public._access_catalog() c where c.perm = p_perm) then raise exception 'Unknown permission'; end if;
+  if p_on then
+    insert into public.staff_access (role, perm, changed_by) values (p_role, p_perm, auth.uid()) on conflict do nothing;
+  else
+    delete from public.staff_access where role = p_role and perm = p_perm;
+  end if;
+  perform public._audit('access_changed', 'role', p_role, p_role, jsonb_build_object('role', p_role, 'perm', p_perm, 'allowed', p_on));
+  return public.admin_access();
+end $$;
+revoke all on function public.admin_access_set(text, text, boolean) from public, anon;
+grant execute on function public.admin_access_set(text, text, boolean) to authenticated;
+-- <<< 8y2 access
+
 -- >>> 8z customer reminders
 -- ============================================================
 -- 8z. CUSTOMERS WHO HAVEN'T FINISHED THEIR PROFILE + REMINDER EMAILS
@@ -8316,7 +8612,7 @@ create or replace function public.admin_incomplete_customers()
 returns jsonb language plpgsql security definer set search_path = public
 as $$
 begin
-  if coalesce(public.staff_role() in ('super_admin','admin'), false) is not true then raise exception 'Only admins can see this list'; end if;
+  if not public.staff_can('people') then raise exception 'You don''t have access to this. Ask the owner to allow it in Access.'; end if;
   return (select coalesce(jsonb_agg(z order by z.created_at desc), '[]') from public._cust_remindable() z);
 end $$;
 revoke all on function public.admin_incomplete_customers() from public, anon;
@@ -8329,7 +8625,7 @@ returns jsonb language plpgsql security definer set search_path = public
 as $$
 declare r record; sent int := 0; skipped int := 0; items text; room int; req bigint;
 begin
-  if coalesce(public.staff_role() in ('super_admin','admin'), false) is not true then raise exception 'Only admins can send reminders'; end if;
+  if not public.staff_can('remind') then raise exception 'You don''t have access to this. Ask the owner to allow it in Access.'; end if;
   room := greatest(0, 280 - (select count(*) from public.email_log where sent_at > date_trunc('day', now() at time zone 'Asia/Kolkata') at time zone 'Asia/Kolkata'));
   if p_user is null then room := least(room, greatest(1, least(coalesce(p_limit, 100), 200))); end if;
   if room = 0 then raise exception 'Today''s email limit is used up (free plan: 300 a day). Try again tomorrow.'; end if;
@@ -8368,12 +8664,12 @@ begin
   select role into rl from public.profiles where id = p_user;
   if not found then raise exception 'No such person'; end if;
   if rl = 'photographer' then
-    if not public.is_staff() then raise exception 'Staff only'; end if;
+    if not public.staff_can('photographers') then raise exception 'Staff only'; end if;
     select approval_status, reminded_at into g from public.photographers where id = p_user;
     return jsonb_build_object('role', rl, 'missing', coalesce(to_jsonb(public._pg_missing(p_user)), '[]'),
       'reminded_at', g.reminded_at, 'can_remind', coalesce(g.approval_status in ('approved','pending'), false));
   end if;
-  if coalesce(public.staff_role() in ('super_admin','admin'), false) is not true then raise exception 'Only admins can see this'; end if;
+  if not public.staff_can('people') then raise exception 'Only admins can see this'; end if;
   return jsonb_build_object('role', rl, 'missing', coalesce(to_jsonb(public._cust_missing(p_user)), '[]'),
     'reminded_at', (select profile_reminded_at from public.profiles where id = p_user),
     'can_remind', exists (select 1 from public._cust_remindable() c where c.id = p_user));
@@ -8481,4 +8777,5 @@ select
   exists (select 1 from pg_proc where proname = 'offer_ready_guard')   as quote_ready_ready,
   exists (select 1 from pg_proc where proname = '_su_admin_health')   as owner_only_ready,
   exists (select 1 from pg_class where relname = 'photographer_identity')   as pg_identity_ready,
-  exists (select 1 from pg_proc where proname = 'admin_remind_customers')   as cust_remind_ready;
+  exists (select 1 from pg_proc where proname = 'admin_remind_customers')   as cust_remind_ready,
+  exists (select 1 from pg_proc where proname = 'admin_access_set')   as access_ready;

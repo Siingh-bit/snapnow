@@ -458,7 +458,7 @@ function openTab(k){
   render();
   if(k === 'overview') loadInsights(!!S.insights);
   if(k === 'users') loadUsers(!!S.users);
-  if(k === 'pros'){ loadData(); if(S.me.role !== 'manager'){ loadUsers(true); loadKycAll(); } }
+  if(k === 'pros'){ loadData(); if(can("people")) loadUsers(true); if(can("id_docs")) loadKycAll(); }
   if(k === 'payments') loadPayments(!!S.pay);
   if(k === 'offers'){ loadOffers(); if(!S.pay) loadPayments(true); }
   if(k === 'activity') loadAudit();
@@ -496,10 +496,11 @@ async function loadMe(){
   if(error){ S.err = "Couldn't verify access: "+error.message; S.view="login"; render(); return; }
   if(!row){ S.view="denied"; S.deniedEmail=u.user.email; S.suspended=false; render(); return; }
   if(row.status !== 'active'){ S.view="denied"; S.deniedEmail=u.user.email; S.suspended=true; render(); return; }
-  S.me = row; S.view = "console"; render();
+  S.me = row; S.access = null; S.view = "console"; render();
+  loadAccess();
   loadData();
   loadInsights();
-  if(row.role !== 'manager') loadUsers(true);
+  if(can("people")) loadUsers(true);
 }
 
 async function signIn(){
@@ -586,7 +587,7 @@ async function signOut(){
 /* ============================ data ============================ */
 
 async function loadData(){
-  const isSuper = S.me.role === 'super_admin';
+  const isSuper = can("team");
   const [bk, rq, pg, st, inv, ready, est] = await Promise.all([
     sb.from('bookings').select('id,request_id,customer_id,photographer_id,customer_name,photographer_name,category,start_at,city,pincode,price,photographer_amount,status,payment_status,balance_status,created_at').order('created_at',{ascending:false}).limit(1000),
     sb.from('requests').select('id,customer_id,customer_name,category,city,pincode,budget,status,start_at,created_at').order('created_at',{ascending:false}).limit(1000),
@@ -790,7 +791,7 @@ function miniTable(title, rows, key, label, kind, dtitle){
 }
 
 function vOverview(){
-  const money = S.me.role !== "manager";
+  const money = can("money");
   const I = S.insights, k = I && I.kpis, r = periodRange();
   const head = `
   <div class="between" style="flex-wrap:wrap;gap:12px">
@@ -1117,7 +1118,7 @@ function vPayments(){
     ${tile(num(refundsDue.length), "Refunds to do", "", "", "refunds_due", "Refunds to do", null, true)}
     ${!isSup() ? "" : tile(inr(refunded), "Refunded", "", "", "refunds", "Refunds", null, true)}
   </div>
-  ${S.me.role === "super_admin" ? `<div class="xs muted2 mt8">Commission is ${P.commission}% of each booking. Customers pay an advance when they book and the balance online once the shoot starts; payouts become due when both are paid. <button class="linkbtn" onclick="setCommission()">Change</button></div>` : ""}
+  ${can("finance") ? `<div class="xs muted2 mt8">Commission is ${P.commission}% of each booking. Customers pay an advance when they book and the balance online once the shoot starts; payouts become due when both are paid. <button class="linkbtn" onclick="setCommission()">Change</button></div>` : ""}
 
   ${refundsDue.length ? `<div class="sec mt24">Refunds to do (${refundsDue.length})</div>
   <div class="card tblwrap"><table><thead><tr><th>Booking</th><th>Customer</th><th>Paid</th><th>Why</th><th></th></tr></thead><tbody>
@@ -1179,7 +1180,7 @@ function vStoragePlans(){
     ${paid.slice(0, 200).map(o => `<tr><td class="muted">${when(o.paid_at)}</td><td>${userLink(o.photographer_id, pgName(o.photographer_id))}</td><td>${esc(o.plan_name || o.plan)}</td><td>${inr(o.amount)}</td>
       <td class="sm">${esc(methodName(o.payment_group))}</td><td>${fmt(o.period_end)}</td><td>${o.environment === "test" ? '<span class="chip amber">Test</span>' : ""}</td></tr>`).join("")}
   </tbody></table></div>` : `<div class="card mt12"><div class="xs muted2">No storage plans bought yet.</div></div>`}
-  ${S.me.role === "super_admin" ? `<div class="card mt12"><div class="sec">Plans and prices</div>
+  ${can("finance") ? `<div class="card mt12"><div class="sec">Plans and prices</div>
     <div class="row" style="flex-wrap:wrap;gap:10px"><label class="xs muted">Free storage (MB) <input id="spFree" class="input" type="number" min="10" style="width:110px;padding:8px 10px" value="${esc(cfg.free_mb)}"></label></div>
     ${(cfg.plans || []).map((p, i) => `<div class="row mt8" style="flex-wrap:wrap;gap:10px">
       <label class="xs muted">Name <input id="spName${i}" class="input" style="width:120px;padding:8px 10px" value="${esc(p.name)}"></label>
@@ -1318,8 +1319,8 @@ function vDenied(){
 
 function vConsole(){
   const me = S.me;
-  const isSuper = me.role === 'super_admin';
-  const canUsers = me.role !== 'manager';
+  const isSuper = can("team");
+  const canUsers = can("people");
   const tabs = [["overview","Overview"]];
   if(canUsers) tabs.push(["users","Users"]);
   const waiting = (S.photographers || []).filter(p => p.approval_status === 'pending').length;
@@ -1396,7 +1397,7 @@ function csvOf(name, cols, rows){
   document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
 }
 function bkRowsHtml(){
-  const money = S.me.role !== 'manager', list = bkList();
+  const money = can("money"), list = bkList();
   if(!list.length) return `<tr><td colspan="9"><div class="empty">No bookings match.</div></td></tr>`;
   return list.map(b=>`<tr class="rowlink" onclick="openBooking('${b.id}')">
       <td>${when(b.start_at)}</td><td class="xs">${payRef(b.id)}</td><td>${userLink(b.customer_id, b.customer_name||'—')}</td><td>${userLink(b.photographer_id, b.photographer_name||'—')}</td>
@@ -1406,7 +1407,7 @@ function bkRowsHtml(){
 }
 function vBookings(){
   if(!S.bookings.length) return `<div class="card"><div class="empty">No bookings yet.</div></div>`;
-  const money = S.me.role !== 'manager', n = st => S.bookings.filter(b => st === "all" || b.status === st).length;
+  const money = can("money"), n = st => S.bookings.filter(b => st === "all" || b.status === st).length;
   return `<div class="between" style="flex-wrap:wrap;gap:10px">
       <div class="tabs" style="width:fit-content;flex-wrap:wrap">${BK_STATUSES.map(([k,l]) => `<button class="tab ${(S.bkFilter||'all')===k?'on':''}" onclick="S.bkFilter='${k}';render()">${l} <span class="muted2">${n(k)}</span></button>`).join("")}</div>
       <div class="row"><input id="bkQ" class="input" style="width:240px;padding:9px 12px" placeholder="Search name, city, ref…" value="${esc(S.bkQ||'')}" oninput="S.bkQ=this.value;setHtml('bkBody',bkRowsHtml())">
@@ -1461,7 +1462,7 @@ async function decide(id, status){
   S.rejecting = null;
   S.note = status === "approved" ? (p.display_name + " is approved and has been emailed.") : (p.display_name + " wasn't approved. They've been emailed your reason.");
   await loadData();
-  if(S.me.role !== "manager") loadUsers(true);
+  if(can("people")) loadUsers(true);
 }
 function pendingCard(p, canDecide){
   const photos = p.portfolio || [], cats = (p.categories || []).map(c => CAT_NAMES[c] || c).join(", ");
@@ -1485,7 +1486,7 @@ function pendingCard(p, canDecide){
     ${flags.length ? `<div class="xs mt12" style="color:#ffd88a">Worth checking: ${flags.map(esc).join(" · ")}</div>` : ""}
     <div class="xs muted2 mt12">Offers: <b>${esc(SVC_NAMES[p.services || "photo"])}</b> · Gear: ${esc(gearText(p) || "not listed")} · Storage: ${S.storeUse && S.storeUse[p.id] ? MB(S.storeUse[p.id].used) + " of " + MB(S.storeUse[p.id].quota) : (loadStoreUse(), "…")}</div>
     <div class="mt12">${pgDocButtons(p)}</div>
-    ${S.me.role !== "manager" ? kycBox(p, canDecide) : ""}
+    ${can("id_docs") ? kycBox(p, canDecide) : ""}
     ${canDecide ? (S.rejecting === p.id ? `
       <div class="mt12"><textarea id="rejWhy-${p.id}" class="input" rows="2" maxlength="500" placeholder="What should they fix? e.g. Please add at least 6 photos of your own work."></textarea>
         <div class="row mt8"><button class="btn sm danger" ${S.busyId===p.id?'disabled':''} onclick="decide('${p.id}','rejected')">Send and don't approve</button>
@@ -1497,7 +1498,7 @@ function pendingCard(p, canDecide){
   </div>`;
 }
 function vPros(){
-  const canDecide = S.me.role !== "manager";
+  const canDecide = can("approve");
   const all = S.photographers || [];
   const pending = all.filter(p => p.approval_status === "pending").sort((a,b) => Date.parse(a.submitted_at||a.created_at) - Date.parse(b.submitted_at||b.created_at));
   const rejected = all.filter(p => p.approval_status === "rejected");
@@ -1614,7 +1615,7 @@ async function setUserStatus(id, status){
 }
 function statusCell(u){
   if(u.is_staff) return "";
-  if(!isSup()) return (u.account_status || "active") !== "active" ? `<span class="chip red">${u.account_status === "blocked" ? "Blocked" : "Suspended"}</span>` : "";
+  if(!can("accounts")) return (u.account_status || "active") !== "active" ? `<span class="chip red">${u.account_status === "blocked" ? "Blocked" : "Suspended"}</span>` : "";
   const st = u.account_status || "active";
   return `${st !== "active" ? `<div><span class="chip red">${st === "blocked" ? "Blocked" : "Suspended"}</span></div><div class="xs muted2 mt8" style="max-width:200px">${esc(u.status_reason || "")}${u.status_until ? " · until " + fmt(u.status_until) : ""}</div>` : ""}
     <div class="row mt8" style="gap:6px;flex-wrap:wrap">${st === "active"
@@ -1875,7 +1876,7 @@ function vOffers(){
   if(!S.off){ loadOffers(); return `<div class="empty">Loading…</div>`; }
   const O = S.off, aud = S.offAud || "customer", list = (O.offers || []).filter(o => o.audience === aud);
   const live = (O.offers || []).filter(o => o.active && (!o.ends_at || Date.parse(o.ends_at) > Date.now()));
-  const isSuper = S.me.role === "super_admin", P = O.referral_program || {};
+  const isSuper = can("insights"), P = O.referral_program || {};
   const totalActive = (O.benefit_totals || []).filter(x => x.status === "active").reduce((t, x) => t + Number(x.n), 0);
   return `<div class="grid">
       <div class="stat hl"><div class="v">${num(live.length)}</div><div class="l">Live offers</div></div>
@@ -1938,7 +1939,7 @@ const MONEY_KINDS = new Set(['payouts_paid','booking_value','collected','commiss
 const PERIOD_KINDS = new Set(['visitors','referrer','device','returning_visitors','requests','requests_quoted','requests_booked','city','category','quotes',
   'bookings','completed','cancelled','booking_value','status','payouts_paid','collected','commission','payments_failed','method','refunds','signups',
   'signups_customers','signups_photographers','reviews','messages']);
-const canDrill = kind => kind && (S.me.role !== "manager" || !MONEY_KINDS.has(kind));
+const canDrill = kind => kind && (can("money") || !MONEY_KINDS.has(kind));
 /* a clickable tile */
 function tile(v, l, sub, cls, kind, title, arg, allTime){
   if(!canDrill(kind)) return kpi(v, l, sub, cls);
@@ -2034,7 +2035,7 @@ async function openBooking(id){
 }
 function vBooking(){
   const x = S.bk; if(!x) return "";
-  const d = x.data, b = d && d.booking, money = S.me.role !== "manager";
+  const d = x.data, b = d && d.booking, money = can("money");
   const kv = (k, v) => v == null || v === "" ? "" : `<div class="kvr"><span class="muted2">${k}</span><span>${v}</span></div>`;
   return `<div class="sheet-bg top" onclick="if(event.target===this){S.bk=null;render()}"><div class="sheet narrow" role="dialog" aria-label="Booking">
     <div class="between"><div class="h2">Booking ${payRef(x.id)}</div><button class="btn sm" onclick="S.bk=null;render()">${S.drill ? "Back" : "Close"}</button></div>
@@ -2084,7 +2085,7 @@ function rowsTable(title, head, rows, onRow){
     : `<div class="xs muted2">Nothing yet in this period.</div>`}</div>`;
 }
 function vReports(){
-  const R = S.report, money = S.me.role !== "manager", r = periodRange();
+  const R = S.report, money = can("money"), r = periodRange();
   if(S.reportErr) return `<div class="warn mt24">${esc(S.reportErr)}</div>`;
   if(!R) return `<div class="empty">Loading reports…</div>`;
   const F = R.funnel || {}, M = R.money, P = R.prices || {};
@@ -2261,7 +2262,7 @@ const CH_COLORS = { "Search":"#4d8dff", "AI assistants":"#a67cff", "Social":"#ff
 const chColor = (c, i) => CH_COLORS[c] || PAL[i % PAL.length];
 const pc = (a, b) => b ? (Math.round(1000 * a / b) / 10) + "%" : "—";
 const n0 = v => num(v == null ? 0 : v);
-const money = () => S.me && S.me.role !== "manager";
+const money = () => S.me && can("money");
 function dt(d){ return d ? new Date(d).toLocaleString("en-IN", { day: "numeric", month: "short", year: "2-digit", hour: "numeric", minute: "2-digit" }) : "—"; }
 function dts(d){ return d ? new Date(d).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit", second: "2-digit" }) : "—"; }
 function ktile(v, l, sub, cls, onclick){
@@ -2723,7 +2724,7 @@ function vReferrals(){
 }
 function refEditor(P){
   P = P || {};
-  const isSuper = S.me.role === "super_admin";
+  const isSuper = can("insights");
   if(!isSuper) return `<div class="card sm">${P.enabled ? "Referral rewards are ON." : "Referral rewards are OFF."} Only a super admin can change them.</div>`;
   return `<div class="card">
     <label class="sw"><input id="rf_enabled" type="checkbox" ${P.enabled ? "checked" : ""}> Referral rewards are ON</label>
@@ -2986,7 +2987,7 @@ function vUser360(){
       <div class="card"><div class="sec">Details</div>${kvs([["Email", m && p.email ? `<a href="mailto:${esc(p.email)}">${esc(p.email)}</a>` : ""], ["Phone", m && p.phone ? `<a href="tel:${esc(p.phone)}">${esc(p.phone)}</a>` : ""],
         ["City", esc([p.city, p.state, p.pincode].filter(Boolean).join(", "))], ["Member no.", num(p.member_no)], ["Account", esc(p.status) + (p.status_reason ? " — " + esc(p.status_reason) : "") + (p.status_until ? " until " + dt(p.status_until) : "")],
         ["Invited by", p.referred_by ? userLink(p.referred_by.id, p.referred_by.name, p.referred_by.public_id) + (p.referral_at ? " · " + fmt(p.referral_at) : "") : ""], ["Invite rewarded", p.referral_rewarded_at ? dt(p.referral_rewarded_at) : ""]])}
-        ${isSup() ? `<div class="row mt12" style="flex-wrap:wrap">${p.status === "active" ? `<button class="btn sm danger" onclick="setUserStatus('${p.id}','suspended').then(()=>openUser('${p.id}'))">Suspend</button><button class="btn sm danger" onclick="setUserStatus('${p.id}','blocked').then(()=>openUser('${p.id}'))">Block</button>` : `<button class="btn sm" onclick="setUserStatus('${p.id}','active').then(()=>openUser('${p.id}'))">Restore account</button>`}
+        ${can("accounts") ? `<div class="row mt12" style="flex-wrap:wrap">${p.status === "active" ? `<button class="btn sm danger" onclick="setUserStatus('${p.id}','suspended').then(()=>openUser('${p.id}'))">Suspend</button><button class="btn sm danger" onclick="setUserStatus('${p.id}','blocked').then(()=>openUser('${p.id}'))">Block</button>` : `<button class="btn sm" onclick="setUserStatus('${p.id}','active').then(()=>openUser('${p.id}'))">Restore account</button>`}
           ${p.name !== "Deleted user" ? `<button class="btn sm danger" onclick="adminDeleteAccount('${p.id}')">Delete account…</button>` : ""}
           ${p.phone ? `<a class="btn sm" href="https://wa.me/${esc(String(p.phone).replace(/\D/g, "").replace(/^(\d{10})$/, "91$1"))}" target="_blank" rel="noopener">WhatsApp</a>` : ""}</div>` : ""}</div>
       <div class="card"><div class="sec">How they found SnapPro</div>
@@ -3102,6 +3103,7 @@ const ICO = {
   tag: '<path d="M20.6 13.4l-7.2 7.2a2 2 0 0 1-2.8 0L2 12V2h10l8.6 8.6a2 2 0 0 1 0 2.8z"/><circle cx="7" cy="7" r="1.5"/>',
   mega: '<path d="M3 11v2a1 1 0 0 0 1 1h3l5 4V6L7 10H4a1 1 0 0 0-1 1z"/><path d="M16 8a5 5 0 0 1 0 8"/>',
   shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+  key: '<circle cx="8" cy="15" r="4"/><path d="M10.8 12.2L20 3M16 7l3 3M14 9l2 2"/>',
   list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
   team: '<circle cx="12" cy="7" r="4"/><path d="M5 21a7 7 0 0 1 14 0"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>',
@@ -3121,12 +3123,12 @@ const ic = (n, s, c) => `<svg width="${s || 18}" height="${s || 18}" viewBox="0 
 /* ---------- the menu: every page in plain words ----------
    Need to know: the owner (super admin) sees the whole business. Admins and managers see only
    the pages their daily work needs; the database enforces the same rules. */
-const isSup = () => !!(S.me && S.me.role === "super_admin");
+const isSup = () => can("finance");
 /* every price shows what the customer pays AND what the photographer gets, so nobody has to work it out.
    Bookings and quotes use the exact locked amount; budgets use the standard rate (a photographer's own rate can differ). */
 function loadStdRate(){ if(S.stdRate !== undefined) return; S.stdRate = null;
   sb.from("platform_settings").select("value").eq("key", "commission_pct").maybeSingle().then(({ data }) => { const n = data ? Number(data.value) : NaN; S.stdRate = isFinite(n) ? n : 25; render(); }); }
-const moneyRole = () => !!(S.me && S.me.role !== "manager");
+const moneyRole = () => can("money");
 const pgNetStd = g => { if(g == null || g === "") return null; loadStdRate(); return S.stdRate == null ? null : Math.round(g) - Math.round(Math.round(g) * S.stdRate / 100); };
 function dualPrice(cust, pg, approx){
   if(cust == null || cust === "") return `<span class="muted2">—</span>`;
@@ -3135,49 +3137,50 @@ function dualPrice(cust, pg, approx){
   return inr(cust) + (p != null ? `<div class="xs muted2" style="white-space:nowrap" title="${exact ? "Exactly what the photographer receives" : "At the standard " + S.stdRate + "% rate — a photographer's own rate can differ"}">${exact ? "" : "≈ "}photographer ${inr(p)}</div>` : "");
 }
 function navGroups(){
-  const role = S.me.role, money = role !== "manager", sup = role === "super_admin";
+  const c = p => can(p);
   const waiting = (S.photographers || []).filter(p => p.approval_status === "pending").length;
   const refunds = S.pay ? S.pay.payments.filter(p => ["refund_due","refund_failed"].includes(p.refund_status)).length : 0;
   const reports = S.dept && S.dept.trust && S.dept.trust.data ? S.dept.trust.data.reports_open || 0 : 0;
   const g = [
-    { t: "", items: [["overview", "home", "Home", sup ? "Today at a glance and what needs you" : "What needs you today"]] },
-    sup && { t: "Company", items: [
-      ["departments", "grid", "All departments", "Every part of SnapPro and where to go"],
-      ["health", "target", "Business health", "The whole business on one page"],
-      ["usage", "gauge", "Plans & usage", "Free limits used — when to upgrade", S.usageWarn || 0],
-      ["system", "pulse", "System health", "Payments, emails, notifications working?"],
-      ["compliance", "doc", "Legal & compliance", "Agreements, ID checks, GST tracker"] ] },
-    sup && { t: "Safety", items: [
-      ["trust", "shield", "Trust & support", "Reports, blocks, suspensions", reports],
-      ["quality", "filter", "Data quality", "Duplicate, fake or unfinished accounts"],
-      ["activity", "list", "Staff activity", "Who on the team did what"],
-      ["team", "team", "Team", "Invite staff and set their access"] ] },
+    { t: "", items: [["overview", "home", "Home", c("company") ? "Today at a glance and what needs you" : "What needs you today"]] },
+    amOwner() && { t: "Owner", items: [["access", "key", "Access", "Who can see and do what — only you"]] },
+    { t: "Company", items: [
+      c("company") && ["departments", "grid", "All departments", "Every part of SnapPro and where to go"],
+      c("company") && ["health", "target", "Business health", "The whole business on one page"],
+      c("company") && ["usage", "gauge", "Plans & usage", "Free limits used — when to upgrade", S.usageWarn || 0],
+      c("company") && ["system", "pulse", "System health", "Payments, emails, notifications working?"],
+      c("company") && ["compliance", "doc", "Legal & compliance", "Agreements, ID checks, GST tracker"] ] },
+    { t: "Safety", items: [
+      c("safety") && ["trust", "shield", "Trust & support", "Reports, blocks, suspensions", reports],
+      c("safety") && ["quality", "filter", "Data quality", "Duplicate, fake or unfinished accounts"],
+      c("activity") && ["activity", "list", "Staff activity", "Who on the team did what"],
+      c("team") && ["team", "team", "Team", "Invite staff and set their access"] ] },
     { t: "People", items: [
-      money && ["users", "users", "Everyone", "All customers and photographers"],
-      ["pros", "cam", "Photographers", "Approve new ones, check IDs", waiting],
-      ["cities", "pin", "Cities", "Customers & photographers city by city, call list", S.fuDue || 0],
-      ["scorecard", "star", "Photographer scorecard", "Who quotes, wins, cancels — who to call"],
-      sup && ["customers", "heart", "Customer insights", "Who books, who comes back"],
-      sup && ["leads", "funnel", "Leads", "Where new people come from"],
-      sup && ["referrals", "gift", "Invites & referrals", "Friends inviting friends"] ] },
+      c("people") && ["users", "users", "Everyone", "All customers and photographers"],
+      c("photographers") && ["pros", "cam", "Photographers", "Approve new ones, check IDs", waiting],
+      c("cities") && ["cities", "pin", "Cities", "Customers & photographers city by city, call list", S.fuDue || 0],
+      c("photographers") && ["scorecard", "star", "Photographer scorecard", "Who quotes, wins, cancels — who to call"],
+      c("insights") && ["customers", "heart", "Customer insights", "Who books, who comes back"],
+      c("insights") && ["leads", "funnel", "Leads", "Where new people come from"],
+      c("insights") && ["referrals", "gift", "Invites & referrals", "Friends inviting friends"] ] },
     { t: "Shoots", items: [
-      ["requests", "bolt", "Shoot requests", "What customers have asked for"],
-      ["bookings", "cal", "Bookings", "Every booked shoot"],
-      sup && ["ops", "gear", "Operations", "Speed, cancellations, cities"],
-      ["timeline", "clock", "Live timeline", "Everything that happens, as it happens"] ] },
+      c("shoots") && ["requests", "bolt", "Shoot requests", "What customers have asked for"],
+      c("shoots") && ["bookings", "cal", "Bookings", "Every booked shoot"],
+      c("insights") && ["ops", "gear", "Operations", "Speed, cancellations, cities"],
+      c("shoots") && ["timeline", "clock", "Live timeline", "Everything that happens, as it happens"] ] },
     { t: "Money", items: [
-      money && ["payments", "card", "Payments & refunds", "Money in from customers, refunds", refunds],
-      money && ["payouts", "wallet", "Photographer payouts", "Who's owed, pay them, holds", S.po && S.po.data ? (S.po.data.photographers || []).filter(p => Number(p.ready) > 0).length : 0],
-      sup && ["finance", "chart", "Profit & finance", "Revenue, commission, profit"],
-      sup && ["commission", "pct", "Commission", "Standard rate and each photographer's rate"],
-      sup && ["offers", "tag", "Offers & promo codes", "Discounts and rewards"],
-      sup && ["financepack", "dl", "Monthly finance pack", "One Excel file for your CA"] ] },
-    sup && { t: "Grow", items: [
-      ["marketing", "mega", "Marketing", "Campaigns, sources, conversion"],
-      ["adspend", "coin", "Ad spend & results", "What each channel costs and brings"],
-      ["segments", "send", "Segments & messages", "Ready-made lists, message them at once"],
-      ["map", "map", "Map of India", "Customers, photographers, requests by city"],
-      ["retention", "repeat", "Retention", "Do customers come back?"] ] }
+      c("money") && ["payments", "card", "Payments & refunds", "Money in from customers, refunds", refunds],
+      c("money") && ["payouts", "wallet", "Photographer payouts", "Who's owed, pay them, holds", S.po && S.po.data ? (S.po.data.photographers || []).filter(p => Number(p.ready) > 0).length : 0],
+      c("finance") && ["finance", "chart", "Profit & finance", "Revenue, commission, profit"],
+      c("finance") && ["commission", "pct", "Commission", "Standard rate and each photographer's rate"],
+      c("finance") && ["offers", "tag", "Offers & promo codes", "Discounts and rewards"],
+      c("finance") && ["financepack", "dl", "Monthly finance pack", "One Excel file for your CA"] ] },
+    { t: "Grow", items: [
+      c("grow") && ["marketing", "mega", "Marketing", "Campaigns, sources, conversion"],
+      c("grow") && ["adspend", "coin", "Ad spend & results", "What each channel costs and brings"],
+      c("grow") && ["segments", "send", "Segments & messages", "Ready-made lists, message them at once"],
+      c("grow") && ["map", "map", "Map of India", "Customers, photographers, requests by city"],
+      c("grow") && ["retention", "repeat", "Retention", "Do customers come back?"] ] }
   ].filter(Boolean);
   g.forEach(x => x.items = x.items.filter(Boolean));
   return g.filter(x => x.items.length);
@@ -3188,7 +3191,7 @@ function vStaffHome(){
   return `${secT("Your pages", "Everything your role can open. Ask the owner if you need something else.")}
   <div class="grid">${items.map(([k, i, l, d]) => `<button class="stat tap" style="text-align:left" onclick="goPage('${k}')"><div class="row" style="gap:10px">${ic(i, 20)}<b>${l}</b></div><div class="xs muted2 mt8">${esc(d)}</div></button>`).join("")}</div>`;
 }
-function vNoAccess(){ return `<div class="card"><div class="empty">This page is only for the owner (super admin).</div></div>`; }
+function vNoAccess(){ return `<div class="card"><div class="empty">You don't have access to this page. The owner can allow it in Access.</div></div>`; }
 const navItem = k => { for(const g of navGroups()) for(const it of g.items) if(it[0] === k) return it; return null; };
 function goPage(k){ S.navOpen = false; S.menuOpen = false; S.trail = []; S.drill = null; S.u360 = null; S.bk = null; S.poPg = null; S.poOut = null; S.poPay = null; openTab(k); try{ window.scrollTo(0, 0); }catch(e){} }
 
@@ -3232,7 +3235,7 @@ vConsole = function(){
       ${S.err ? `<div class="errbar">${esc(S.err)}</div>` : ""}
       <div class="pbody">${
         S.tab === "commission" ? (isSup() ? vCommission() : vNoAccess()) :
-        S.tab === "overview" ? vAttention() + (isSup() ? vOverview() : vStaffHome()) :
+        S.tab === "overview" ? vAttention() + (can("company") ? vOverview() : vStaffHome()) :
         tabContent()
       }</div>
     </main>
@@ -3242,12 +3245,13 @@ function tabContent(){
   const V = { users: vUsers, bookings: vBookings, payments: vPayments, payouts: vPayouts, requests: vRequests, pros: vPros, offers: vOffers, activity: vActivity, team: vTeam,
               leads: vLeads, marketing: vMarketing, finance: vFinance, ops: vOps, customers: vCustomers, referrals: vReferrals, trust: vTrust, timeline: vTimeline,
               cities: vCities, health: vHealth, system: vSystem, compliance: vCompliance,
-              departments: vDepartments, usage: vUsage, segments: vSegments, map: vMap, adspend: vAdspend, retention: vRetention, scorecard: vScorecard, quality: vQuality, financepack: vFinancePack };
+              access: vAccess, departments: vDepartments, usage: vUsage, segments: vSegments, map: vMap, adspend: vAdspend, retention: vRetention, scorecard: vScorecard, quality: vQuality, financepack: vFinancePack };
   if(S.tab !== "overview" && !navItem(S.tab)) return vNoAccess();
-  return V[S.tab] ? V[S.tab]() : vAttention() + (isSup() ? vOverview() : vStaffHome());
+  return V[S.tab] ? V[S.tab]() : vAttention() + (can("company") ? vOverview() : vStaffHome());
 }
 /* one line about every page, and a tip */
 const PAGE_HELP = {
+  access: ["Only you (the owner) see this page. Choose exactly what each staff role can see and do.", "Tick to allow, untick to take away. It's saved straight away and checked by the database too."],
   overview: ["Today at a glance. Anything that needs a decision is at the top.", "Click any number to see the people, bookings or payments behind it."],
   users: ["Every customer and photographer. Click a row to see everything about that person.", "Search by name, phone, email, city or SnapPro ID (SPC… customers, SPP… photographers)."],
   pros: ["Photographers waiting for approval, their ID checks, and everyone already approved.", "Approve or send back a profile here. Click a name to see their full history."],
@@ -3273,7 +3277,7 @@ const PAGE_HELP = {
 function loadTodo(){ if(S.todoLoading) return; S.todoLoading = 1; sb.rpc("admin_todo").then(({ data }) => { S.todo = data || {}; S.todoLoading = 0; render(); }); }
 function vAttention(){
   if(!S.todo) loadTodo();
-  const k = S.todo || {}, money = S.me.role !== "manager", T = { kyc: { submitted: k.kyc_submitted }, reports_open: k.reports_open };
+  const k = S.todo || {}, money = can("money"), T = { kyc: { submitted: k.kyc_submitted }, reports_open: k.reports_open };
   const waiting = (S.photographers || []).filter(p => p.approval_status === "pending").length;
   if(S.fuDue === undefined && typeof loadFollowUps === "function") setTimeout(loadFollowUps);
   const items = [
@@ -3861,8 +3865,8 @@ function poAccountsCsv(){
 /* "owed to photographers" anywhere opens this page */
 const _openDrillPo = openDrill;
 openDrill = function(kind, title, arg, allTime){
-  if(kind === "payouts_due" && S.me.role !== "manager"){ goPage("payouts"); return; }
-  if(kind === "payouts_paid" && S.me.role !== "manager"){ S.poF.view = "sent"; goPage("payouts"); return; }
+  if(kind === "payouts_due" && can("money")){ goPage("payouts"); return; }
+  if(kind === "payouts_paid" && can("money")){ S.poF.view = "sent"; goPage("payouts"); return; }
   return _openDrillPo(kind, title, arg, allTime);
 };
 const _openTabPo = openTab;
@@ -3875,7 +3879,7 @@ const _vBookingPo = vBooking;
 vBooking = function(){ return _vBookingPo() + vPgPay() + vPayoutSheet() + vPayDialog(); };
 /* the booking sheet: receipt numbers, payouts and holds for that booking */
 function bookingPayoutCard(){
-  const x = S.bk; if(!x || !x.data || S.me.role === "manager") return "";
+  const x = S.bk; if(!x || !x.data || !can("money")) return "";
   const d = x.data, b = d.booking || {}, pays = (d.payments || []).filter(p => p.status === "paid"), outs = d.payouts || [];
   if(!pays.length && !outs.length) return "";
   const share = pays.reduce((t, p) => t + N(p.share), 0), out = pays.reduce((t, p) => t + N(p.paid_out), 0);
@@ -3906,7 +3910,7 @@ render = function(){
     }
   }
   /* a photographer's person page: a Payouts button */
-  if(S.u360 && S.u360.data && S.u360.data.profile && S.u360.data.profile.role === "photographer" && S.me.role !== "manager"){
+  if(S.u360 && S.u360.data && S.u360.data.profile && S.u360.data.profile.role === "photographer" && can("money")){
     const sh = [...document.querySelectorAll(".sheet[aria-label=Person]")].pop(), id = S.u360.data.profile.id;
     const btn = sh && [...sh.querySelectorAll("button")].find(b => b.textContent.trim() === "On timeline");
     if(btn && !sh.querySelector(".po-open")) btn.insertAdjacentHTML("beforebegin", `<button class="btn sm po-open" onclick="openPgPay('${id}')">Payouts</button>`);
@@ -3929,7 +3933,7 @@ function agrAdmCard(id){
   if(!A){ setTimeout(() => loadAgrAdm(id)); return ""; }
   if(A.loading) return "";
   if(A.err) return `<div class="card mt16 agr-adm"><div class="sec">Partner Agreement</div><div class="xs muted2">${esc(A.err)}</div></div>`;
-  const cur = (A.list || []).find(x => x.version === A.current), money = S.me.role !== "manager";
+  const cur = (A.list || []).find(x => x.version === A.current), money = can("money");
   const row = x => `<div class="kvr"><span>${x.method === "paper" ? "Signed on paper" : "Accepted in the app"} · v${esc(x.version)}</span><span>${x.method === "paper" ? fmt(x.signed_on) + (x.note ? ` · <span class="muted">${esc(x.note)}</span>` : "") + (x.recorded_by ? ` <span class="xs muted2">(recorded by ${esc(x.recorded_by)})</span>` : "") : dt(x.accepted_at) + (x.ip ? ` <span class="xs muted2">· IP ${esc(x.ip)}</span>` : "")}</span></div>`;
   return `<div class="card mt16 agr-adm"><div class="between" style="flex-wrap:wrap;gap:8px"><div class="sec" style="margin:0">Partner Agreement</div>
       <div class="row">${cur ? `<span class="chip green">Accepted v${esc(cur.version)}</span>` : `<span class="chip amber">Not accepted (v${esc(A.current)})</span>`}
@@ -3975,7 +3979,7 @@ function vPgDoc(){
   const d = S.pgDoc; if(!d) return "";
   const p = pgById(d.id), list = p.portfolio || [];
   const isVid = u => /\.(mp4|webm|mov|m4v)(\?|$)/i.test(u);
-  const body = d.kind === "id" ? kycBox(p, S.me.role !== "manager") : d.kind === "gear" ? gearDocHtml(p)
+  const body = d.kind === "id" ? kycBox(p, can("approve")) : d.kind === "gear" ? gearDocHtml(p)
     : !list.length ? `<div class="empty">No portfolio photos.</div>`
     : `<div class="xs muted2 mt8">${list.length} item${list.length === 1 ? "" : "s"} · click one to open it full screen, then use ← → or swipe</div>
        <div class="pfgrid mt8">${list.map((u, i) => `<button class="pfi" title="Open item ${i + 1}" onclick="pfOpen('${p.id}',${i})">${isVid(u) ? `<video src="${esc(u)}#t=0.1" preload="metadata" muted></video><i>Video</i>` : `<img src="${esc(u)}" loading="lazy" alt="Portfolio ${i + 1}">`}</button>`).join("")}</div>`;
@@ -4036,7 +4040,7 @@ function rawRows(obj, editMap, id, skip){
   return Object.keys(obj).filter(k => !(skip || []).includes(k)).map(k => `<div class="kv"><span>${esc(k)}</span><span>${show(obj[k])}${editMap && editMap[k] ? ` <button class="linkbtn" onclick='editPerson("${id}","${k}","${esc(editMap[k])}",${JSON.stringify(obj[k] == null ? "" : obj[k]).replace(/'/g, "&#39;")})'>Edit</button>` : ""}</span></div>`).join("");
 }
 function recordHtml(p){
-  const R = S.u360 && S.u360.rec, mgr = S.me.role === "manager";
+  const R = S.u360 && S.u360.rec, mgr = !can("people");
   if(mgr) return "";
   if(!R) return `<details class="u3"><summary onclick="if(!S.u360.rec)loadRecord('${p.id}')">Everything we store — every detail, editable (opening it is logged)</summary><div class="mt8 xs muted2">Loading…</div></details>`;
   if(R === "loading") return `<details class="u3" open><summary>Everything we store</summary><div class="mt8 xs muted2">Loading…</div></details>`;
@@ -4087,7 +4091,7 @@ function proFilterChips(){
 
 /* the Gear window (opened from the Photographers tab) */
 function gearDocHtml(p){
-  const canDecide = S.me.role !== "manager";
+  const canDecide = can("approve");
   if(p.gear_photo && !(S.gearUrls || {})[p.gear_photo]) loadGearUrl(p.gear_photo);
   const url = (S.gearUrls || {})[p.gear_photo];
   return `<div class="grid2 mt12">
@@ -4125,7 +4129,7 @@ function incompleteHtml(){
   if(S.incomplete === undefined){ loadIncomplete(); return `<div class="card"><div class="xs muted2">Checking who can't take orders yet…</div></div><div style="height:16px"></div>`; }
   const L = S.incomplete; if(L.err) return `<div class="warn">${esc(L.err)}</div><div style="height:16px"></div>`;
   if(!L.length) return "";
-  const canSend = S.me.role !== "manager", stale = L.filter(x => !x.reminded_at || Date.now() - Date.parse(x.reminded_at) > 3 * 864e5).length;
+  const canSend = can("remind"), stale = L.filter(x => !x.reminded_at || Date.now() - Date.parse(x.reminded_at) > 3 * 864e5).length;
   return `<details class="card" open style="margin-bottom:16px"><summary class="sec" style="cursor:pointer;margin:0">Can't take orders yet (${L.length})</summary>
     <div class="xs muted2 mt8">These photographers are missing something they need before they can send quotes. A reminder email lists exactly what's missing and links to the app.</div>
     <div class="row mt12" style="flex-wrap:wrap;gap:8px">${canSend ? `<button class="btn sm primary" ${stale ? "" : "disabled"} onclick="remindPhotographers(null,${stale})">Email everyone not reminded in 3 days (${stale})</button>` : ""}
@@ -4249,7 +4253,7 @@ function fitsReq(p, r){
   return why;
 }
 function personActions(x, msg, kind){
-  const money = S.me.role !== "manager";
+  const money = can("money");
   return `<div class="row mt8" style="flex-wrap:wrap;gap:6px">
     ${money && x.phone ? `<a class="btn sm" href="tel:+91${digits10(x.phone)}">Call</a><a class="btn sm" target="_blank" rel="noopener" href="${esc(waLink(x.phone, msg))}">WhatsApp</a>` : money ? `<span class="xs muted2">No phone number</span>` : ""}
     <button class="btn sm" onclick="openNote('${x.id}',${esc(JSON.stringify(x.name || ""))})">Add call note</button>
@@ -4441,7 +4445,7 @@ function vSystem(){
     ${htile((set.advance_pct != null ? set.advance_pct : 25) + "%", "Advance customers pay to book", "The rest is paid once the shoot starts")}
     ${htile(esc(String(set.partner_agreement_version || "1.0")), "Partner Agreement version", "Photographers re-accept when this changes")}
     ${htile(String(set.require_gear_to_quote) === "false" ? "Off" : "On", "Gear needed before quoting", "Photographers must list a camera or phone to send quotes")}
-    ${htile(num(D.staff), "Team members", "", "", S.me.role === "super_admin" ? "goPage('team')" : "")}
+    ${htile(num(D.staff), "Team members", "", "", can("team") ? "goPage('team')" : "")}
   </div>
   ${mediaPanel()}`;
 }
@@ -4545,7 +4549,7 @@ function mediaPanel(){
   if(S.me.role !== "super_admin" && S.me.role !== "admin") return "";
   if(S.mediaSt === undefined || S.mediaSt === null){ setTimeout(loadMediaStatus); return ""; }
   const st = S.mediaSt; if(st.err) return `<div class="warn mt16">${esc(st.err)}</div>`;
-  const onCdn = st.media_base === MEDIA_CDN, sup = S.me.role === "super_admin", T = S.mediaTest;
+  const onCdn = st.media_base === MEDIA_CDN, sup = can("company"), T = S.mediaTest;
   return `${secT("Photo & video links (CDN)", "Portfolio photos and videos are stored in Amazon S3. With the CloudFront CDN on media.snappro.in they load faster and the links show snappro.in instead of amazonaws.com.")}
   <div class="card">
     <div class="kv"><span>Links now point to</span><span><b>${esc((st.media_base || st.s3_base || "Amazon S3").replace("https://", ""))}</b></span></div>
@@ -4594,7 +4598,7 @@ function csvDownload(name, rows){ if(typeof downloadCsv === "function") download
 function vDepartments(){
   if(!S.dept.health){ S.dept.health = { busy: true }; setTimeout(() => deptLoad("health", true)); }
   const H = S.dept.health && S.dept.health.data, F = H && H.funnel, Su = H && H.supply, M = H && H.money, Cu = H && H.customers;
-  const money = S.me.role !== "manager";
+  const money = can("money");
   const d = (icon, name, who, watch, nums, pages) => `<div class="card"><div class="row" style="gap:10px">${ic(icon, 22)}<div><div class="h2" style="margin:0">${name}</div><div class="xs muted2">${who}</div></div></div>
     <div class="sm mt12">${watch}</div>
     ${nums.length ? `<div class="grid mt12" style="grid-template-columns:repeat(auto-fit,minmax(120px,1fr))">${nums.map(([v, l]) => `<div class="stat"><div class="v" style="font-size:20px">${v}</div><div class="l">${l}</div></div>`).join("")}</div>` : ""}
@@ -4668,7 +4672,7 @@ const SEGS = [["pg_no_quote_14d", "Photographers — no quote in 14 days", "Appr
   ["cust_past", "Customers — completed a shoot", "Happy customers: ask for a review or the next shoot."], ["cust_dormant", "Customers — not seen in 30 days", "Bring them back with an offer."], ["cust_all", "All customers", ""]];
 function vSegments(){
   const w = deptWait("segments", true); if(w) return w;
-  const C = S.dept.segments.data || {}, k = S.segKey, money = S.me.role !== "manager", admin = S.me.role === "super_admin" || S.me.role === "admin";
+  const C = S.dept.segments.data || {}, k = S.segKey, money = can("money"), admin = can("grow");
   if(k && (!S.segPeople || S.segPeople.key !== k || S.segPeople.city !== (S.segCity || ""))) loadSegPeople();
   const P = S.segPeople && S.segPeople.key === k ? S.segPeople.list : null, seg = SEGS.find(x => x[0] === k);
   if(!S.bcHist && !S.bcLoading){ S.bcLoading = 1; sb.rpc("admin_broadcast_history").then(r => { S.bcHist = r.data || []; S.bcLoading = 0; render(); }); }
@@ -4971,7 +4975,7 @@ async function remindPerson(id, role){
   return remindCustomers(id, 1);
 }
 function personTopHtml(D){
-  const p = D.profile, m = D.money !== false && moneyRole(), canSend = S.me.role !== "manager";
+  const p = D.profile, m = can("people"), canSend = can("remind");
   const phone = p.phone ? String(p.phone).replace(/\D/g, "").replace(/^(\d{10})$/, "91$1") : "";
   const M = (S.pmiss || {})[p.id];
   if(M === undefined && (p.role === "photographer" || m)) setTimeout(() => loadPersonMissing(p.id));
@@ -4999,7 +5003,7 @@ async function pgDecide(id, status){ await decide(id, status); if(S.u360 && S.u3
 function pgAllHtml(id){
   const p = pgById(id); if(!p || !p.display_name) return "";
   if(S.kycAll === undefined && typeof loadKycAll === "function"){ S.kycAll = null; setTimeout(loadKycAll); }
-  const canDecide = S.me.role !== "manager", list = p.portfolio || [], ident = (S.idName || {})[id] || {};
+  const canDecide = can("approve"), list = p.portfolio || [], ident = (S.idName || {})[id] || {};
   const isVid = u => /\.(mp4|webm|mov|m4v)(\?|$)/i.test(u);
   const st = p.approval_status;
   const decideHtml = !canDecide ? "" : st === "approved" ? `<span class="chip green">Approved ${p.approved_at ? fmt(p.approved_at) : ""}</span>`
@@ -5045,6 +5049,118 @@ function autoRowClick(r){
   if(r.user_id) return `openUser('${esc(r.user_id)}')`;
   if(r.public_id && r.id) return `openUser('${esc(r.id)}')`;
   return "";
+}
+
+/* ===================== ACCESS (owner only) =====================
+   The owner (one person, locked) ticks what each staff role may open and do. Every tick is enforced
+   by the database too. The admin shows each person only the pages and buttons they're allowed. */
+
+const ACCESS = [
+  { g: "Company", k: "company", t: "Company overview",
+    d: "Opens All departments, Business health (revenue, bookings, sign-ups, the whole funnel), Plans & usage (free limits and running costs), System health (are payments, emails and notifications working) and Legal & compliance (agreements, ID checks, GST tracker). Also the media-link switch." },
+  { g: "Company", k: "team", t: "Team — invite and manage staff",
+    d: "Opens Team: invite new staff by email, change someone's role (super admin, admin or manager), suspend or remove them, resend invites. They can never change or remove the owner." },
+  { g: "Safety", k: "safety", t: "Trust & safety",
+    d: "Opens Trust & support and Data quality: reports between customers and photographers, blocks, suspensions, account-deletion requests, duplicate or fake accounts. They can act on reports (warn, dismiss, close)." },
+  { g: "Safety", k: "activity", t: "Staff activity log",
+    d: "Opens Staff activity: every action each team member took — who approved, refunded, edited, emailed or changed what, and when." },
+  { g: "Safety", k: "accounts", t: "Suspend, block or delete accounts",
+    d: "Suspend, block or restore any customer or photographer, and delete an account when someone asks (their personal details are erased; this can't be undone)." },
+  { g: "Safety", k: "chats", t: "Read chats",
+    d: "Read the chat messages between a customer and their photographer on any booking (from the booking window and a person's page)." },
+  { g: "People", k: "people", t: "Everyone + contact details",
+    d: "Opens Everyone: every customer and photographer with email, mobile number and city; the list of customers who haven't finished their profile; Call / WhatsApp / Email buttons and “Everything we store” on a person's page; downloading the people CSV." },
+  { g: "People", k: "edit_people", t: "Edit people's details",
+    d: "Change anyone's name, mobile number, city, UPI IDs and photographer details from their page. Every change is saved to the Staff activity log." },
+  { g: "People", k: "remind", t: "Send reminder emails",
+    d: "Email customers and photographers exactly what's missing from their profile — one person, or everyone not reminded in the last 3 days." },
+  { g: "People", k: "cities", t: "Cities & call list",
+    d: "Opens Cities: customers and photographers city by city, where there are gaps, the call list with phone numbers, call notes and follow-ups." },
+  { g: "People", k: "insights", t: "Customer insights, leads & referrals",
+    d: "Opens Customer insights (who books, who comes back), Leads (where sign-ups come from — Google, ads, invites), Invites & referrals (and changing the referral program) and Operations (speed, cancellations by city)." },
+  { g: "Photographers", k: "photographers", t: "See photographers",
+    d: "Opens Photographers and the Photographer scorecard: new applications, portfolios, gear, ratings, who quotes and wins, and the photographer section on a person's page." },
+  { g: "Photographers", k: "id_docs", t: "See ID and face photos",
+    d: "See the government ID (front and back) and face photo each photographer uploaded for the identity check. These are private documents." },
+  { g: "Photographers", k: "approve", t: "Approve photographers & check IDs",
+    d: "Approve or turn down new photographers (they're emailed), mark an ID check as genuine or ask them to re-do it, mark gear as checked, and switch the Verified badge on or off." },
+  { g: "Shoots", k: "shoots", t: "Shoots and bookings",
+    d: "Opens Shoot requests, Bookings and the Live timeline: what customers asked for, every booking with its quotes, status and review. Prices only show if “See money” is also ticked." },
+  { g: "Money", k: "money", t: "See money",
+    d: "Opens Payments & refunds and Photographer payouts, and shows prices everywhere: what customers paid, what photographers get, advances and balances, UPI IDs for payouts and refunds." },
+  { g: "Money", k: "money_actions", t: "Refunds & payouts",
+    d: "Send refunds to customers through Razorpay, mark “no refund”, hold or release a photographer's payout, mark payouts as paid and remind photographers to add their UPI ID. Real money moves — tick only for people you trust with it." },
+  { g: "Money", k: "finance", t: "Finance & pricing",
+    d: "Opens Profit & finance, Commission (the standard rate and each photographer's own rate), Offers & promo codes, the Monthly finance pack (Excel for your CA) and storage plan prices. Also shows SnapPro's fee on payments." },
+  { g: "Grow", k: "grow", t: "Growth & mass messages",
+    d: "Opens Marketing, Ad spend & results, Segments & messages (send app notifications and emails to many people at once), the Map of India and Retention." }
+];
+const ACCESS_DEFAULTS = { super_admin: ACCESS.map(a => a.k), admin: ["people","edit_people","remind","photographers","id_docs","approve","shoots","cities","chats","money","money_actions"], manager: ["photographers","shoots","cities"] };
+const ROLE_NAMES = { super_admin: "Super admin", admin: "Admin", manager: "Manager" };
+
+const amOwner = () => !!(S.access && S.access.owner);
+function can(p){
+  if(!S.me) return false;
+  if(S.access) return S.access.owner || (S.access.perms || []).includes(p);
+  return (ACCESS_DEFAULTS[S.me.role] || []).includes(p);
+}
+async function loadAccess(){
+  const { data, error } = await sb.rpc("my_access");
+  if(error){ console.warn("Access:", error.message); return; }   // older database: role defaults stay in use
+  S.access = data;
+  if(can("people") && !S.users) loadUsers(true);
+  render();
+}
+
+/* the Access page */
+async function loadAccessAdmin(){
+  const { data, error } = await sb.rpc("admin_access");
+  S.accAdm = error ? { err: /function/i.test(error.message) ? "This needs the latest database update — run supabase/snappro.sql in the Supabase SQL Editor." : error.message } : data;
+  render();
+}
+async function setAccess(role, perm, on){
+  const was = S.accAdm; S.accBusy = role + perm; render();
+  const { data, error } = await sb.rpc("admin_access_set", { p_role: role, p_perm: perm, p_on: on });
+  S.accBusy = null;
+  if(error){ S.err = error.message; S.accAdm = was; render(); return; }
+  S.accAdm = data; S.note = (on ? "Allowed: " : "Removed: ") + (ACCESS.find(a => a.k === perm) || {}).t + " for " + ROLE_NAMES[role] + "s. It applies the next time they open or refresh the admin.";
+  render();
+}
+async function resetAccess(role){
+  if(!confirm("Put " + ROLE_NAMES[role] + " back to the standard access?")) return;
+  const A = S.accAdm, cur = (A.roles || {})[role] || [], def = ACCESS.filter(a => ((A.defaults || {})[a.k] || []).includes(role)).map(a => a.k);
+  for(const a of ACCESS){
+    const want = def.includes(a.k), has = cur.includes(a.k);
+    if(want !== has){ const { error } = await sb.rpc("admin_access_set", { p_role: role, p_perm: a.k, p_on: want }); if(error){ S.err = error.message; break; } }
+  }
+  S.note = ROLE_NAMES[role] + " is back to the standard access."; await loadAccessAdmin();
+}
+function vAccess(){
+  if(!amOwner()) return vNoAccess();
+  if(S.accAdm === undefined){ S.accAdm = null; loadAccessAdmin(); }
+  const A = S.accAdm;
+  if(!A) return `<div class="empty">Loading…</div>`;
+  if(A.err) return `<div class="warn">${esc(A.err)}</div>`;
+  const role = S.accRole || "super_admin", allowed = (A.roles || {})[role] || [], people = (A.staff || []).filter(s => s.role === role && !s.owner);
+  const owner = (A.staff || []).find(s => s.owner);
+  const groups = [...new Set(ACCESS.map(a => a.g))];
+  const isDef = a => ((A.defaults || {})[a.k] || []).includes(role);
+  return `<div class="card"><div class="between" style="flex-wrap:wrap;gap:8px"><div><div class="sec" style="margin:0">Owner</div>
+      <div class="mt8"><b>${esc(A.owner_email || (owner && owner.email) || "")}</b> <span class="chip super">Owner · creator</span></div>
+      <div class="xs muted2 mt8">The owner always has everything, including this page. There is only one owner and it can't be changed, suspended or removed by anyone.</div></div></div></div>
+    <div class="tabs mt16" style="width:fit-content;flex-wrap:wrap">${["super_admin","admin","manager"].map(r => `<button class="tab ${role === r ? "on" : ""}" onclick="S.accRole='${r}';render()">${ROLE_NAMES[r]} <span class="muted2">${((A.roles || {})[r] || []).length}/${ACCESS.length}</span></button>`).join("")}</div>
+    <div class="card mt12"><div class="between" style="flex-wrap:wrap;gap:8px">
+      <div><div class="sec" style="margin:0">What a ${esc(ROLE_NAMES[role].toLowerCase())} can see and do</div>
+        <div class="xs muted2 mt8">Tick a box to allow it, untick to take it away. It's saved straight away and checked by the database too, so it holds even outside this page. People with this role: ${people.length ? people.map(p => `<b>${esc(p.name || p.email)}</b>${p.status !== "active" ? " (" + esc(p.status) + ")" : ""}`).join(", ") : "nobody yet"}.</div></div>
+      <button class="btn sm" onclick="resetAccess('${role}')">Back to standard</button></div>
+    ${groups.map(gr => `<div class="sec mt16">${esc(gr)}</div>
+      ${ACCESS.filter(a => a.g === gr).map(a => { const on = allowed.includes(a.k), busy = S.accBusy === role + a.k;
+        return `<label class="accrow" style="display:flex;gap:12px;align-items:flex-start;padding:12px 0;border-top:1px solid var(--line, rgba(255,255,255,.08));cursor:pointer">
+          <input type="checkbox" id="acc_${role}_${a.k}" ${on ? "checked" : ""} ${busy ? "disabled" : ""} onchange="setAccess('${role}','${a.k}',this.checked)" style="width:20px;height:20px;margin-top:2px;flex:none">
+          <div><div><b>${esc(a.t)}</b> ${on ? '<span class="chip green">Allowed</span>' : '<span class="chip">Not allowed</span>'}${isDef(a) ? ' <span class="xs muted2">· standard for this role</span>' : ""}</div>
+            <div class="xs muted mt8" style="line-height:1.5">${esc(a.d)}</div></div></label>`; }).join("")}`).join("")}
+    </div>
+    ${(A.changed || []).length ? `<div class="card mt12"><div class="sec">Recent changes</div>${A.changed.map(c => `<div class="kv"><span>${dt(c.at)}</span><span>${c.details && c.details.allowed ? "Allowed" : "Removed"} <b>${esc((ACCESS.find(a => a.k === (c.details || {}).perm) || {}).t || (c.details || {}).perm)}</b> for ${esc(ROLE_NAMES[(c.details || {}).role] || "")}s</span></div>`).join("")}</div>` : ""}`;
 }
 
 /* ============================ render ========================== */
