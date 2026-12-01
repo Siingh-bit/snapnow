@@ -334,9 +334,9 @@ const SUPABASE_URL = "https://eafudrjxjtenqoorjzsc.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_n8ub8dzUbfa5uJqA_PHDXw_QLJJINCd";
 
 const ROLES = [
-  {id:"super_admin", label:"Super admin", desc:"Everything, including managing staff"},
-  {id:"admin",       label:"Admin",       desc:"All operations data and customer details"},
-  {id:"manager",     label:"Manager",     desc:"Bookings and requests only"}
+  {id:"super_admin", label:"Super admin", desc:"Everything the owner allows in Access (standard: everything except Access)"},
+  {id:"admin",       label:"Admin",       desc:"What the owner allows in Access (standard: approvals, bookings, payments, customer details)"},
+  {id:"manager",     label:"Manager",     desc:"What the owner allows in Access (standard: bookings, requests, photographers)"}
 ];
 const roleLabel = r => (ROLES.find(x=>x.id===r)||{label:r}).label;
 
@@ -1339,7 +1339,7 @@ function vConsole(){
           <div class="sm" style="font-weight:700">${esc(me.name||me.email)}</div>
           <div class="xs muted2">${esc(me.email)}</div>
         </div>
-        <span class="chip ${me.role==='super_admin'?'super':me.role}">${roleLabel(me.role)}</span>
+        <span class="chip ${me.role==='super_admin'?'super':me.role}">${amOwner() ? "Owner · creator" : roleLabel(me.role)}</span>
         <button class="btn sm" onclick="signOut()">Sign out</button>
       </div>
     </div>
@@ -1557,10 +1557,10 @@ function vTeam(){
         if(owner) return `<tr>
           <td><div style="font-weight:600">${esc(s.name||s.email.split('@')[0])}${isMe?' <span class="xs muted2">(you)</span>':''}</div>
               <div class="xs muted2">${esc(s.email)}</div></td>
-          <td>Super admin</td>
+          <td><span class="chip super">Owner · creator</span></td>
           <td><span class="chip green">${s.status}</span></td>
           <td class="muted">${fmt(s.created_at)}</td>
-          <td style="text-align:right"><span class="chip" title="The owner account can't be changed, suspended or removed">Owner · locked</span></td></tr>`;
+          <td style="text-align:right"><span class="chip" title="The owner account can't be changed, suspended or removed">Locked</span></td></tr>`;
         return `<tr>
           <td><div style="font-weight:600">${esc(s.name||s.email.split('@')[0])}${isMe?' <span class="xs muted2">(you)</span>':''}</div>
               <div class="xs muted2">${esc(s.email)}</div></td>
@@ -1714,7 +1714,7 @@ function auditBodyHtml(){
   if(!rows.length) return `<tr><td colspan="4"><div class="empty">Nothing recorded${S.auditQ ? " that matches" : " in this period"}.</div></td></tr>`;
   return rows.slice(0, 1000).map(a => `<tr>
     <td class="muted">${when(a.at)}</td>
-    <td><div style="font-weight:600">${esc(a.staff_email || "—")}</div><div class="xs muted2">${esc(roleLabel(a.staff_role || ""))}</div></td>
+    <td><div style="font-weight:600">${esc(a.staff_email || "—")}</div><div class="xs muted2">${esc(OWNER_EMAILS.includes(String(a.staff_email || "").toLowerCase()) ? "Owner" : roleLabel(a.staff_role || ""))}</div></td>
     <td><div style="font-weight:600">${esc(a.action)}</div>${a.target_name ? `<div class="xs muted2">${esc(a.target_name)}</div>` : ""}</td>
     <td class="xs" style="white-space:normal;max-width:420px">${auditDetails(a.details)}${a.target_type === "booking" && a.target_id ? ` <button class="linkbtn" onclick="openBooking('${esc(a.target_id)}')">booking ›</button>` : ""}</td></tr>`).join("");
 }
@@ -3217,7 +3217,7 @@ vConsole = function(){
           <button class="avatar-b" onclick="S.menuOpen=!S.menuOpen;render()" aria-label="Profile and settings"><span>${esc(initials)}</span></button>
           ${S.menuOpen ? `<div class="pmenu" role="menu">
             <div class="pm-me"><div class="sm" style="font-weight:800">${esc(me.name || me.email)}</div><div class="xs muted2">${esc(me.email)}</div>
-              <span class="chip ${me.role === "super_admin" ? "super" : me.role} mt8">${roleLabel(me.role)}</span></div>
+              <span class="chip ${me.role === "super_admin" ? "super" : me.role} mt8">${amOwner() ? "Owner · creator" : roleLabel(me.role)}</span></div>
             <div class="pm-sec">Appearance</div>
             <div class="seg">${[["light","sun","Light"],["dark","moon","Dark"],["system","monitor","Device"]].map(([v, i, l]) =>
               `<button class="${pref === v ? "on" : ""}" onclick="setTheme('${v}')">${ic(i, 15)} ${l}</button>`).join("")}</div>
@@ -3270,7 +3270,7 @@ const PAGE_HELP = {
   marketing: ["Which campaigns, websites and channels bring visitors, sign-ups and bookings.", "Use the link builder to make trackable links for ads and posts."],
   trust: ["Reports from users, blocked and suspended accounts, ID checks, low reviews and deleted accounts.", "Open reports are at the top. Click a person to see everything about them before deciding."],
   activity: ["Every action by your team — approvals, refunds, payouts, suspensions, chats opened.", "Use it to check who changed what, and when."],
-  team: ["Invite staff and choose what they can see.", "Managers can't see money or contact details. Only super admins can manage the team."]
+  team: ["Invite staff and choose what they can see.", "What each role can see and do is set by the owner in Access. The owner can't be changed or removed."]
 };
 
 /* ---------- Home: things waiting for a decision ---------- */
