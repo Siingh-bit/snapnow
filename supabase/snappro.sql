@@ -8678,6 +8678,36 @@ revoke all on function public.admin_person_missing(uuid) from public, anon;
 grant execute on function public.admin_person_missing(uuid) to authenticated;
 -- <<< 8z customer reminders
 
+-- >>> 8z2 portfolio export
+-- ============================================================
+-- 8z2. DOWNLOAD A PHOTOGRAPHER'S WHOLE PORTFOLIO (admin)
+--     The admin builds one ZIP ("<name>_photographer.zip") in the browser. Files the browser can't
+--     fetch directly come through the media Edge Function, which asks the database whether that staff
+--     member is allowed (Access → "See photographers"). Every download is written to Staff activity.
+-- ============================================================
+revoke all on function public._user_can(uuid, text) from public, anon, authenticated;
+
+-- for Edge Functions (service role only): may this staff member do this?
+create or replace function public.staff_user_can(p_user uuid, p_perm text)
+returns boolean language sql stable security definer set search_path = public
+as $$ select public._user_can(p_user, p_perm) $$;
+revoke all on function public.staff_user_can(uuid, text) from public, anon, authenticated;
+grant execute on function public.staff_user_can(uuid, text) to service_role;
+
+create or replace function public.admin_portfolio_exported(p_pg uuid, p_files int, p_missing int)
+returns void language plpgsql security definer set search_path = public
+as $$
+declare nm text;
+begin
+  if not public.staff_can('photographers') then raise exception 'You don''t have access to this. Ask the owner to allow it in Access.'; end if;
+  select display_name into nm from public.photographers where id = p_pg;
+  if not found then raise exception 'No such photographer'; end if;
+  perform public._audit('portfolio_exported', 'photographer', p_pg::text, nm, jsonb_build_object('files', p_files, 'missing', p_missing));
+end $$;
+revoke all on function public.admin_portfolio_exported(uuid, int, int) from public, anon;
+grant execute on function public.admin_portfolio_exported(uuid, int, int) to authenticated;
+-- <<< 8z2 portfolio export
+
 -- =====================================================================
 -- 9. ONE-OFF CLEAN-UP
 -- =====================================================================
@@ -8778,4 +8808,5 @@ select
   exists (select 1 from pg_proc where proname = '_su_admin_health')   as owner_only_ready,
   exists (select 1 from pg_class where relname = 'photographer_identity')   as pg_identity_ready,
   exists (select 1 from pg_proc where proname = 'admin_remind_customers')   as cust_remind_ready,
-  exists (select 1 from pg_proc where proname = 'admin_access_set')   as access_ready;
+  exists (select 1 from pg_proc where proname = 'admin_access_set')   as access_ready,
+  exists (select 1 from pg_proc where proname = 'admin_portfolio_exported')   as portfolio_export_ready;

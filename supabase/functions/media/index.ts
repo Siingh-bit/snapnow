@@ -9,6 +9,7 @@
 //   { action: "verify_buy", order_id, razorpay_payment_id, razorpay_order_id, razorpay_signature }
 //   { action: "buy_status", order_id }
 //   { action: "purge" }                                       → admins: delete files whose 30 days are up
+//   { action: "export_file", url }                            → staff allowed to see photographers: one portfolio file, for the admin's ZIP download
 //
 // Secrets (Supabase → Edge Functions → Secrets), never in the website:
 //   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY  — IAM user limited to snappro-portfolio/portfolio/*
@@ -269,6 +270,20 @@ async function purge(cfg, fetchImpl, user) {
   return { deleted: await purgeSome(cfg, fetchImpl, 200) };
 }
 
+// staff download of one portfolio file (the admin puts them all in one ZIP). Only SnapPro portfolio files.
+async function exportFile(cfg, fetchImpl, user, body) {
+  const ok = await rpc(cfg, fetchImpl, "staff_user_can", { p_user: user.id, p_perm: "photographers" });
+  if (ok !== true) throw new HttpError(403, "You don't have access to this.");
+  const url = String(body.url || "");
+  let u = null; try { u = new URL(url); } catch (_) { /* checked below */ }
+  const bases = [cfg.publicBase, cfg.host ? "https://" + cfg.host : "", cfg.supabaseUrl ? cfg.supabaseUrl + "/storage/v1/object/public" : ""].filter(Boolean);
+  if (!u || u.search || u.hash || url.includes("..") || !bases.some((b) => url.startsWith(b + "/portfolio/")))
+    throw new HttpError(400, "That isn't a SnapPro portfolio file.");
+  const r = await fetchImpl(url);
+  if (!r.ok || !r.body) throw new HttpError(404, "That file isn't there any more.");
+  return r;
+}
+
 export async function handler(req, env, fetchImpl) {
   const cfg = config(env);
   const headers = cors(req, cfg);
@@ -282,6 +297,10 @@ export async function handler(req, env, fetchImpl) {
     const a = body.action;
     if ((a === "sign" || a === "confirm" || a === "poster" || a === "delete" || a === "purge") && (!cfg.awsKey || !cfg.awsSecret || !cfg.host))
       throw new HttpError(503, "Photo storage isn't set up yet.");
+    if (a === "export_file") {
+      const f = await exportFile(cfg, fetchImpl, user, body);
+      return new Response(f.body, { status: 200, headers: { ...headers, "Content-Type": f.headers.get("content-type") || "application/octet-stream", "Cache-Control": "no-store" } });
+    }
     let out;
     if (a === "sign") out = await sign(cfg, fetchImpl, user, body);
     else if (a === "confirm") out = await confirm(cfg, fetchImpl, user, body);

@@ -3986,7 +3986,7 @@ function vPgDoc(){
   return `<div class="sheet-bg top" style="z-index:66" onclick="if(event.target===this){S.pgDoc=null;render()}"><div class="sheet wide" role="dialog" aria-label="${d.kind === "id" ? "ID documents" : d.kind === "gear" ? "Gear" : "Portfolio"}">
     <div class="between"><div><div class="h2">${d.kind === "id" ? "ID documents" : d.kind === "gear" ? "Gear" : "Portfolio"} · ${esc(p.display_name || "Photographer")}</div>
       <div class="xs muted2 mt8">${esc(idOf(p.id))}${emailOf(p.id) ? " · " + esc(emailOf(p.id)) : ""}${p.city ? " · " + esc(p.city) : ""}</div></div>
-      <div class="row"><button class="btn sm" onclick="openPgDoc('${p.id}','${d.kind === "id" ? "pf" : "id"}')">${d.kind === "id" ? "Portfolio" : "ID documents"}</button>
+      <div class="row">${d.kind === "pf" ? pfExportBtn(p.id) : ""}<button class="btn sm" onclick="openPgDoc('${p.id}','${d.kind === "id" ? "pf" : "id"}')">${d.kind === "id" ? "Portfolio" : "ID documents"}</button>
         <button class="btn sm" onclick="S.pgDoc=null;openUser('${p.id}')">Full record</button><button class="btn sm" onclick="S.pgDoc=null;render()">Close</button></div></div>
     ${body}
     ${d.kind === "id" ? `<div class="xs muted2 mt12">ID photos stay stored for as long as the account exists, so you can open them again any time. Links to the photos expire after 1 hour — reopen this window for fresh ones.</div>` : ""}
@@ -5029,7 +5029,7 @@ function pgAllHtml(id){
         ["Based in", esc([p.city, p.state, p.pincode].filter(Boolean).join(", "))],
         ["Signed up", p.submitted_at || p.created_at ? dt(p.submitted_at || p.created_at) : ""]])}</div>
     </div>
-    ${sub(`Portfolio (${list.length})`, list.length ? `<div class="pfgrid mt8">${list.map((u, i) => `<button class="pfi" title="Open item ${i + 1}" onclick="pfOpen('${id}',${i})">${isVid(u) ? `<video src="${esc(u)}#t=0.1" preload="metadata" muted></video><i>Video</i>` : `<img src="${esc(u)}" loading="lazy" alt="Portfolio ${i + 1}">`}</button>`).join("")}</div><div class="xs muted2 mt8">Click any item to open it full screen.</div>` : `<div class="xs muted2">Nothing uploaded yet.</div>`)}
+    ${sub(`Portfolio (${list.length}) ${pfExportBtn(id)}`, list.length ? `<div class="pfgrid mt8">${list.map((u, i) => `<button class="pfi" title="Open item ${i + 1}" onclick="pfOpen('${id}',${i})">${isVid(u) ? `<video src="${esc(u)}#t=0.1" preload="metadata" muted></video><i>Video</i>` : `<img src="${esc(u)}" loading="lazy" alt="Portfolio ${i + 1}">`}</button>`).join("")}</div><div class="xs muted2 mt8">Click any item to open it full screen.</div>` : `<div class="xs muted2">Nothing uploaded yet.</div>`)}
     ${sub("ID and face check", typeof kycBox === "function" ? kycBox(p, canDecide) : "")}
     ${sub("Gear", typeof gearDocHtml === "function" ? gearDocHtml(p) : "")}
   </div>`;
@@ -5161,6 +5161,79 @@ function vAccess(){
             <div class="xs muted mt8" style="line-height:1.5">${esc(a.d)}</div></div></label>`; }).join("")}`).join("")}
     </div>
     ${(A.changed || []).length ? `<div class="card mt12"><div class="sec">Recent changes</div>${A.changed.map(c => `<div class="kv"><span>${dt(c.at)}</span><span>${c.details && c.details.allowed ? "Allowed" : "Removed"} <b>${esc((ACCESS.find(a => a.k === (c.details || {}).perm) || {}).t || (c.details || {}).perm)}</b> for ${esc(ROLE_NAMES[(c.details || {}).role] || "")}s</span></div>`).join("")}</div>` : ""}`;
+}
+
+/* ===================== DOWNLOAD A PHOTOGRAPHER'S WHOLE PORTFOLIO =====================
+   One ZIP called "<full name>_photographer.zip" with every photo and video they uploaded, numbered in
+   portfolio order. Built in the browser (photos and videos are already compressed, so files are stored
+   as they are). If the browser can't fetch a file directly, it comes through the media Edge Function.
+   Anything that still can't be fetched is listed in a text file inside the ZIP. */
+
+const ZIP_CRC = (() => { const t = new Uint32Array(256); for(let n = 0; n < 256; n++){ let c = n; for(let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function zipCrc(u8){ let c = 0xFFFFFFFF; for(let i = 0; i < u8.length; i++) c = ZIP_CRC[(c ^ u8[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+function zipBlob(files){
+  const te = new TextEncoder(), parts = [], central = [], d = new Date();
+  const tm = ((d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1)) & 0xFFFF, dy = (((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate()) & 0xFFFF;
+  let off = 0;
+  for(const f of files){
+    const nm = te.encode(f.name), crc = zipCrc(f.data), sz = f.data.length;
+    const h = new DataView(new ArrayBuffer(30));
+    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); h.setUint16(8, 0, true); h.setUint16(10, tm, true); h.setUint16(12, dy, true);
+    h.setUint32(14, crc, true); h.setUint32(18, sz, true); h.setUint32(22, sz, true); h.setUint16(26, nm.length, true); h.setUint16(28, 0, true);
+    parts.push(h.buffer, nm, f.data);
+    const c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true); c.setUint16(10, 0, true); c.setUint16(12, tm, true); c.setUint16(14, dy, true);
+    c.setUint32(16, crc, true); c.setUint32(20, sz, true); c.setUint32(24, sz, true); c.setUint16(28, nm.length, true); c.setUint32(42, off, true);
+    central.push(c.buffer, nm);
+    off += 30 + nm.length + sz;
+  }
+  const csz = central.reduce((t, b) => t + b.byteLength, 0), e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true); e.setUint32(12, csz, true); e.setUint32(16, off, true);
+  return new Blob([...parts, ...central, e.buffer], { type: "application/zip" });
+}
+const safeFileName = s => String(s || "").replace(/[\\/:*?"<>|\u0000-\u001f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80) || "SnapPro";
+function personFullName(id){
+  const ident = (S.idName || {})[id], u = (S.users || []).find(x => x.id === id), p = pgById(id);
+  return (ident && ident.legal_name) || (u && u.name && u.name !== "User" ? u.name : "") || (p && p.display_name) || "SnapPro";
+}
+async function pfFetch(url){
+  try{ const r = await fetch(url, { mode: "cors", cache: "no-store" }); if(r.ok) return new Uint8Array(await r.arrayBuffer()); }catch(e){}
+  try{   // the browser couldn't fetch it directly → through the media Edge Function
+    const { data: { session } } = await sb.auth.getSession();
+    const r = await fetch(SUPABASE_URL + "/functions/v1/media", { method: "POST", headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY, Authorization: "Bearer " + (session ? session.access_token : SUPABASE_ANON_KEY) },
+      body: JSON.stringify({ action: "export_file", url }) });
+    if(r.ok && !/json/.test(r.headers.get("content-type") || "")) return new Uint8Array(await r.arrayBuffer());
+  }catch(e){}
+  return null;
+}
+async function exportPortfolio(id){
+  const p = pgById(id), list = (p.portfolio || []).slice();
+  if(!list.length){ S.err = "This photographer hasn't uploaded anything yet."; render(); return; }
+  if(S.pfx && S.pfx.busy) return;
+  S.pfx = { id, busy: true, done: 0, total: list.length }; render();
+  const files = [], missing = [], used = {};
+  for(let i = 0; i < list.length; i++){
+    const url = list[i], base = decodeURIComponent((url.split("?")[0].split("/").pop() || "file")).replace(/[^\w.-]+/g, "_");
+    const ext = (base.match(/\.[A-Za-z0-9]{2,5}$/) || [""])[0] || (pfIsVid(url) ? ".mp4" : ".jpg");
+    let name = String(i + 1).padStart(2, "0") + "_" + (pfIsVid(url) ? "video" : "photo") + ext.toLowerCase();
+    if(used[name]) name = name.replace(/(\.\w+)$/, "_" + i + "$1"); used[name] = 1;
+    const data = await pfFetch(url);
+    if(data) files.push({ name, data }); else missing.push(url);
+    S.pfx.done = i + 1; render();
+  }
+  if(missing.length) files.push({ name: "could-not-download.txt", data: new TextEncoder().encode("These files couldn't be downloaded. Open each link to save it by hand:\r\n\r\n" + missing.join("\r\n") + "\r\n") });
+  const fname = safeFileName(personFullName(id)) + "_photographer.zip";
+  const a = document.createElement("a"); a.href = URL.createObjectURL(zipBlob(files)); a.download = fname;
+  document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+  S.pfx = null;
+  S.note = "Downloaded " + fname + " — " + (list.length - missing.length) + " of " + list.length + " files" + (missing.length ? " (the rest are listed inside)." : ".");
+  try{ await sb.rpc("admin_portfolio_exported", { p_pg: id, p_files: list.length - missing.length, p_missing: missing.length }); }catch(e){}
+  render();
+}
+function pfExportBtn(id){
+  const p = pgById(id), n = (p.portfolio || []).length, x = S.pfx && S.pfx.id === id ? S.pfx : null;
+  if(!n) return "";
+  return `<button class="btn sm" ${x || (S.pfx && S.pfx.busy) ? "disabled" : ""} onclick="event.stopPropagation();exportPortfolio('${id}')">${x ? "Downloading " + x.done + " of " + x.total + "…" : "Download all (" + n + ") as ZIP"}</button>`;
 }
 
 /* ============================ render ========================== */
