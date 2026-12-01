@@ -8256,6 +8256,132 @@ revoke all on function public.admin_todo() from public, anon;
 grant execute on function public.admin_todo() to authenticated;
 -- <<< 8y owner only
 
+-- >>> 8z customer reminders
+-- ============================================================
+-- 8z. CUSTOMERS WHO HAVEN'T FINISHED THEIR PROFILE + REMINDER EMAILS
+--     Same idea as the photographers' "Can't take orders yet" list: admins see which customers
+--     are missing their name, mobile number or city / PIN code, and can email them a reminder
+--     that lists exactly what's missing. Bulk emails skip anyone reminded in the last 3 days and
+--     stay inside the free email plan (Brevo: 300 a day).
+-- ============================================================
+alter table public.profiles add column if not exists profile_reminded_at timestamptz;
+
+-- people can't edit their own source, last-seen, referral flag or when we last reminded them
+create or replace function public.profile_growth_guard()
+returns trigger language plpgsql as $$
+begin
+  if not public.snappro_system() then
+    if tg_op = 'UPDATE' then
+      new.acq := old.acq; new.channel := old.channel; new.visitor_id := old.visitor_id;
+      new.last_seen_at := old.last_seen_at; new.referral_flag := old.referral_flag;
+      new.profile_reminded_at := old.profile_reminded_at;
+    else
+      new.acq := null; new.channel := null; new.visitor_id := null; new.last_seen_at := null; new.referral_flag := null;
+      new.profile_reminded_at := null;
+    end if;
+  end if;
+  return new;
+end $$;
+
+-- what a customer still has to add before they can book
+create or replace function public._cust_missing(p uuid)
+returns text[] language sql stable security definer set search_path = public
+as $$
+  select array_remove(array[
+    case when length(trim(coalesce(pr.name, ''))) < 2 or trim(pr.name) = 'User' then 'Your name' end,
+    case when coalesce(pr.phone, '') = '' then 'Mobile number' end,
+    case when coalesce(pr.city, '') = '' or coalesce(pr.pincode, '') = '' then 'Your city and PIN code' end
+  ], null)
+  from public.profiles pr where pr.id = p
+$$;
+revoke all on function public._cust_missing(uuid) from public, anon, authenticated;
+
+-- the customers who can be reminded: real, active, confirmed email, not staff
+create or replace function public._cust_remindable()
+returns table (id uuid, name text, public_id text, email text, city text, created_at timestamptz,
+               last_seen_at timestamptz, profile_reminded_at timestamptz, requests bigint, missing text[])
+language sql stable security definer set search_path = public
+as $$
+  select pr.id, pr.name, pr.public_id, u.email, pr.city, coalesce(pr.created_at, u.created_at), pr.last_seen_at, pr.profile_reminded_at,
+         (select count(*) from public.requests r where r.customer_id = pr.id), public._cust_missing(pr.id)
+  from public.profiles pr join auth.users u on u.id = pr.id
+  where pr.role = 'customer' and coalesce(pr.status, 'active') = 'active' and pr.name is distinct from 'Deleted user'
+    and u.email is not null and u.email_confirmed_at is not null
+    and not exists (select 1 from public.staff s where s.id = pr.id)
+    and cardinality(public._cust_missing(pr.id)) > 0
+$$;
+revoke all on function public._cust_remindable() from public, anon, authenticated;
+
+create or replace function public.admin_incomplete_customers()
+returns jsonb language plpgsql security definer set search_path = public
+as $$
+begin
+  if coalesce(public.staff_role() in ('super_admin','admin'), false) is not true then raise exception 'Only admins can see this list'; end if;
+  return (select coalesce(jsonb_agg(z order by z.created_at desc), '[]') from public._cust_remindable() z);
+end $$;
+revoke all on function public.admin_incomplete_customers() from public, anon;
+grant execute on function public.admin_incomplete_customers() to authenticated;
+
+-- email one customer (p_user) or everyone not reminded in the last 3 days (up to p_limit, and never past
+-- ~280 emails today so the free Brevo plan keeps working for bookings and payments)
+create or replace function public.admin_remind_customers(p_user uuid default null, p_limit int default 100)
+returns jsonb language plpgsql security definer set search_path = public
+as $$
+declare r record; sent int := 0; skipped int := 0; items text; room int; req bigint;
+begin
+  if coalesce(public.staff_role() in ('super_admin','admin'), false) is not true then raise exception 'Only admins can send reminders'; end if;
+  room := greatest(0, 280 - (select count(*) from public.email_log where sent_at > date_trunc('day', now() at time zone 'Asia/Kolkata') at time zone 'Asia/Kolkata'));
+  if p_user is null then room := least(room, greatest(1, least(coalesce(p_limit, 100), 200))); end if;
+  if room = 0 then raise exception 'Today''s email limit is used up (free plan: 300 a day). Try again tomorrow.'; end if;
+  for r in select * from public._cust_remindable() c
+            where (p_user is null or c.id = p_user)
+              and (p_user is not null or c.profile_reminded_at is null or c.profile_reminded_at < now() - interval '3 days')
+            order by c.created_at desc loop
+    exit when sent >= room;
+    select string_agg('<li>' || replace(replace(m, '<', '&lt;'), '>', '&gt;') || '</li>', '') into items from unnest(r.missing) m;
+    req := public._send_email(r.email, 'Finish your SnapPro profile — it takes a minute',
+      public._email_shell('You''re almost ready to book',
+        'Hi ' || coalesce(nullif(replace(replace(split_part(case when trim(coalesce(r.name, '')) = 'User' then '' else trim(r.name) end, ' ', 1), '<', ''), '>', ''), ''), 'there')
+        || ',<br><br>Thanks for joining SnapPro. To book a photographer, please add:'
+        || '<ul style="padding-left:18px;margin:12px 0">' || items || '</ul>'
+        || 'Then tell us what you''re shooting — photographers near you send their prices, and you pick the one you like.',
+        'Finish my profile', 'https://snappro.in/app.html'));
+    if req is null then skipped := skipped + 1; continue; end if;   -- emails not set up: don't mark as reminded
+    perform set_config('snappro.system', 'on', true);
+    update public.profiles set profile_reminded_at = now() where id = r.id;
+    perform set_config('snappro.system', 'off', true);
+    perform public._audit('customer_reminded', 'user', r.id::text, r.name, jsonb_build_object('missing', r.missing));
+    sent := sent + 1;
+  end loop;
+  if p_user is not null and sent = 0 and skipped = 0 then raise exception 'This customer has nothing missing (or can''t be emailed).'; end if;
+  return jsonb_build_object('sent', sent, 'skipped', skipped);
+end $$;
+revoke all on function public.admin_remind_customers(uuid, int) from public, anon;
+grant execute on function public.admin_remind_customers(uuid, int) to authenticated;
+
+-- for the person page: what's missing for this one person, and when we last reminded them
+create or replace function public.admin_person_missing(p_user uuid)
+returns jsonb language plpgsql security definer set search_path = public
+as $$
+declare rl text; g record;
+begin
+  select role into rl from public.profiles where id = p_user;
+  if not found then raise exception 'No such person'; end if;
+  if rl = 'photographer' then
+    if not public.is_staff() then raise exception 'Staff only'; end if;
+    select approval_status, reminded_at into g from public.photographers where id = p_user;
+    return jsonb_build_object('role', rl, 'missing', coalesce(to_jsonb(public._pg_missing(p_user)), '[]'),
+      'reminded_at', g.reminded_at, 'can_remind', coalesce(g.approval_status in ('approved','pending'), false));
+  end if;
+  if coalesce(public.staff_role() in ('super_admin','admin'), false) is not true then raise exception 'Only admins can see this'; end if;
+  return jsonb_build_object('role', rl, 'missing', coalesce(to_jsonb(public._cust_missing(p_user)), '[]'),
+    'reminded_at', (select profile_reminded_at from public.profiles where id = p_user),
+    'can_remind', exists (select 1 from public._cust_remindable() c where c.id = p_user));
+end $$;
+revoke all on function public.admin_person_missing(uuid) from public, anon;
+grant execute on function public.admin_person_missing(uuid) to authenticated;
+-- <<< 8z customer reminders
+
 -- =====================================================================
 -- 9. ONE-OFF CLEAN-UP
 -- =====================================================================
@@ -8354,4 +8480,5 @@ select
   exists (select 1 from pg_proc where proname = 'offer_a_price_from_earnings')   as pricing_net_ready,
   exists (select 1 from pg_proc where proname = 'offer_ready_guard')   as quote_ready_ready,
   exists (select 1 from pg_proc where proname = '_su_admin_health')   as owner_only_ready,
-  exists (select 1 from pg_class where relname = 'photographer_identity')   as pg_identity_ready;
+  exists (select 1 from pg_class where relname = 'photographer_identity')   as pg_identity_ready,
+  exists (select 1 from pg_proc where proname = 'admin_remind_customers')   as cust_remind_ready;

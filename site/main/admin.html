@@ -588,8 +588,8 @@ async function signOut(){
 async function loadData(){
   const isSuper = S.me.role === 'super_admin';
   const [bk, rq, pg, st, inv, ready, est] = await Promise.all([
-    sb.from('bookings').select('id,request_id,customer_name,photographer_name,category,start_at,city,pincode,price,photographer_amount,status,payment_status,balance_status,created_at').order('created_at',{ascending:false}).limit(1000),
-    sb.from('requests').select('id,customer_name,category,city,pincode,budget,status,start_at,created_at').order('created_at',{ascending:false}).limit(1000),
+    sb.from('bookings').select('id,request_id,customer_id,photographer_id,customer_name,photographer_name,category,start_at,city,pincode,price,photographer_amount,status,payment_status,balance_status,created_at').order('created_at',{ascending:false}).limit(1000),
+    sb.from('requests').select('id,customer_id,customer_name,category,city,pincode,budget,status,start_at,created_at').order('created_at',{ascending:false}).limit(1000),
     sb.from('photographers').select('id,display_name,photo_url,city,state,pincode,bio,categories,years_exp,services,gear,travel,travel_km,services_confirmed_at,gear_photo,gear_verified_at,reminded_at,rating,review_count,jobs_done,is_online,is_verified,portfolio,created_at,approval_status,review_note,submitted_at,approved_at,commission_pct,featured_until').order('created_at',{ascending:false}).limit(500),
     sb.from('staff').select('id,email,name,role,status,created_at').order('created_at'),
     isSuper ? sb.from('staff_invites').select('id,email,role,created_at,accepted_at,email_request,email_sent_at').order('created_at',{ascending:false}) : null,
@@ -960,6 +960,7 @@ function vUsers(){
          ["staff", num(count(u => u.is_staff)), "Staff"]]
         .map(([f, v, l]) => `<button class="stat tap ${S.usersFilter===f?'hl':''}" onclick="S.usersFilter='${f}';render()"><div class="v">${v}</div><div class="l">${l} <span class="go">›</span></div></button>`).join("")}
     </div>
+    ${custIncompleteHtml()}
     <div class="between mt16" style="flex-wrap:wrap;gap:10px">
       <div class="tabs" style="width:fit-content;flex-wrap:wrap">${USER_FILTERS.map(([k, l]) => `<button class="tab ${S.usersFilter===k?'on':''}" onclick="S.usersFilter='${k}';render()">${l}</button>`).join("")}</div>
       <div class="row"><input id="usersQ" class="input" style="width:240px;padding:9px 12px" placeholder="Search ID, name, email, city, phone" value="${esc(S.usersQ)}" oninput="usersSearch(this.value)">
@@ -1120,7 +1121,7 @@ function vPayments(){
 
   ${refundsDue.length ? `<div class="sec mt24">Refunds to do (${refundsDue.length})</div>
   <div class="card tblwrap"><table><thead><tr><th>Booking</th><th>Customer</th><th>Paid</th><th>Why</th><th></th></tr></thead><tbody>
-  ${refundsDue.map(p => `<tr><td>${payRef(p.booking_id)}</td><td>${esc(bk(p.booking_id).customer_name || "—")}</td><td>${inr(p.amount)}</td>
+  ${refundsDue.map(p => `<tr><td>${bkLink(p.booking_id)}</td><td>${userLink(bk(p.booking_id).customer_id, bk(p.booking_id).customer_name || "—")}</td><td>${inr(p.amount)}</td>
     <td class="sm">${esc(policyRefund(p).why || "—")}<div class="xs muted2">Suggested refund: ${inr(policyRefund(p).amount)}</div></td>
     <td style="text-align:right;white-space:nowrap"><button class="btn sm primary" ${S.busyId===p.id?'disabled':''} onclick="refundPayment('${p.id}')">${S.busyId===p.id?'Refunding…':'Refund'}</button>
       ${!p.is_duplicate ? `<button class="btn sm" onclick="noRefund('${p.id}')" title="No refund is owed (e.g. a late cancellation). The photographer's share becomes payable.">No refund</button>` : ""}</td></tr>`).join("")}
@@ -1128,7 +1129,7 @@ function vPayments(){
 
   ${balances.length ? `<div class="sec mt24">Balances waiting from customers (${balances.length})</div>
   <div class="card tblwrap"><table><thead><tr><th>Booking</th><th>Customer</th><th>Photographer</th><th>Shoot</th><th>Status</th><th>Balance</th></tr></thead><tbody>
-  ${balances.map(b => `<tr><td>${payRef(b.id)}</td><td>${esc(b.customer_name || "—")}</td><td>${esc(b.photographer_name || "—")}</td><td class="muted">${when(b.start_at)}</td>
+  ${balances.map(b => `<tr><td>${bkLink(b.id)}</td><td>${userLink(b.customer_id, b.customer_name || "—")}</td><td>${userLink(b.photographer_id, b.photographer_name || "—")}</td><td class="muted">${when(b.start_at)}</td>
     <td>${statusChip(b.status)}</td><td class="bold">${inr(b.balance_amount)}</td></tr>`).join("")}
   </tbody></table></div>
   <div class="xs muted2 mt8">The customer pays this in the app. The photographer's share of it is owed as soon as it's paid.</div>` : ""}
@@ -1146,9 +1147,9 @@ function vPayments(){
     <thead><tr><th>Date</th><th>Booking</th><th>Customer</th><th>Photographer</th><th>Amount</th><th>Status</th><th>Method</th><th>Razorpay reference</th><th>Refund</th><th></th></tr></thead>
     <tbody>${list.map(p => `<tr>
       <td class="muted">${when(p.paid_at || p.created_at)}</td>
-      <td>${payRef(p.booking_id)}${p.receipt_no ? `<div class="xs mono">${esc(p.receipt_no)}</div>` : ""}<div class="xs muted2">${esc(p.order_id)}</div></td>
-      <td>${esc(bk(p.booking_id).customer_name || "—")}</td>
-      <td>${esc(bk(p.booking_id).photographer_name || "—")}</td>
+      <td>${bkLink(p.booking_id)}${p.receipt_no ? `<div class="xs mono">${esc(p.receipt_no)}</div>` : ""}<div class="xs muted2">${esc(p.order_id)}</div></td>
+      <td>${userLink(bk(p.booking_id).customer_id, bk(p.booking_id).customer_name || "—")}</td>
+      <td>${userLink(bk(p.booking_id).photographer_id, bk(p.booking_id).photographer_name || "—")}</td>
       <td class="bold">${inr(p.amount)}<div class="xs muted2">${p.stage === "balance" ? "Balance" : "Advance"}${isSup() ? " · fee " + inr(p.commission_amount) : ""}</div></td>
       <td>${payChip(p)}${p.is_duplicate ? `<div class="xs mt8" style="color:#ffd88a">Duplicate payment</div>` : ""}${p.payment_message && p.status !== "paid" ? `<div class="xs muted2 mt8" style="max-width:200px">${esc(p.payment_message)}</div>` : ""}</td>
       <td class="sm">${methodName(p.payment_group)}</td>
@@ -1175,7 +1176,7 @@ function vStoragePlans(){
     <div class="stat"><div class="v">${num(soon.length)}</div><div class="l">Ending in the next 14 days</div></div>
   </div>
   ${paid.length ? `<div class="card tblwrap mt12"><table><thead><tr><th>Paid</th><th>Photographer</th><th>Plan</th><th>Amount</th><th>Method</th><th>Active until</th><th></th></tr></thead><tbody>
-    ${paid.slice(0, 200).map(o => `<tr><td class="muted">${when(o.paid_at)}</td><td>${esc(pgName(o.photographer_id))}</td><td>${esc(o.plan_name || o.plan)}</td><td>${inr(o.amount)}</td>
+    ${paid.slice(0, 200).map(o => `<tr><td class="muted">${when(o.paid_at)}</td><td>${userLink(o.photographer_id, pgName(o.photographer_id))}</td><td>${esc(o.plan_name || o.plan)}</td><td>${inr(o.amount)}</td>
       <td class="sm">${esc(methodName(o.payment_group))}</td><td>${fmt(o.period_end)}</td><td>${o.environment === "test" ? '<span class="chip amber">Test</span>' : ""}</td></tr>`).join("")}
   </tbody></table></div>` : `<div class="card mt12"><div class="xs muted2">No storage plans bought yet.</div></div>`}
   ${S.me.role === "super_admin" ? `<div class="card mt12"><div class="sec">Plans and prices</div>
@@ -1398,7 +1399,7 @@ function bkRowsHtml(){
   const money = S.me.role !== 'manager', list = bkList();
   if(!list.length) return `<tr><td colspan="9"><div class="empty">No bookings match.</div></td></tr>`;
   return list.map(b=>`<tr class="rowlink" onclick="openBooking('${b.id}')">
-      <td>${when(b.start_at)}</td><td class="xs">${payRef(b.id)}</td><td>${esc(b.customer_name||'—')}</td><td>${esc(b.photographer_name||'—')}</td>
+      <td>${when(b.start_at)}</td><td class="xs">${payRef(b.id)}</td><td>${userLink(b.customer_id, b.customer_name||'—')}</td><td>${userLink(b.photographer_id, b.photographer_name||'—')}</td>
       <td class="muted">${esc(CAT_NAMES[b.category]||b.category||'—')}</td><td class="muted">${esc(b.city||'—')} ${esc(b.pincode||'')}</td>
       <td>${statusChip(b.status === 'pending_payment' ? 'awaiting payment' : b.status)}</td>${money?`<td>${dualPrice(b.price, b.photographer_amount)}</td><td class="xs">${esc(({paid:'Paid online',unpaid:'Unpaid',refund_due:'Refund due',refund_pending:'Refund processing',refunded:'Refunded',partially_refunded:'Part refunded',not_required:'Paid directly'})[b.payment_status] || b.payment_status || '—')}${b.payment_status === 'paid' && b.balance_status && b.balance_status !== 'not_required' ? `<div class="muted2">${b.balance_status === 'paid' ? 'Paid in full' : b.balance_status === 'due' ? 'Balance due' : 'Advance paid'}</div>` : ''}</td>`:''}
     </tr>`).join('');
@@ -1419,8 +1420,8 @@ function rqRowsHtml(){
   const list = rqList();
   if(!list.length) return `<tr><td colspan="8"><div class="empty">No requests match.</div></td></tr>`;
   return list.map(r => { const bk = S.bookings.find(b => b.request_id === r.id && b.status !== 'cancelled');
-    return `<tr ${bk ? `class="rowlink" onclick="openBooking('${bk.id}')" title="Open the booking"` : ""}>
-      <td class="muted">${when(r.created_at)}</td><td>${esc(r.customer_name||'—')}</td><td>${esc(CAT_NAMES[r.category]||r.category||'—')}</td>
+    return `<tr class="rowlink" onclick="${bk ? `openBooking('${bk.id}')` : `openUser('${r.customer_id}')`}" title="${bk ? 'Open the booking' : 'Open the customer'}">
+      <td class="muted">${when(r.created_at)}</td><td>${userLink(r.customer_id, r.customer_name||'—')}</td><td>${esc(CAT_NAMES[r.category]||r.category||'—')}</td>
       <td class="muted">${esc(r.city||'—')} ${esc(r.pincode||'')}</td><td>${when(r.start_at)}</td>
       <td>${dualPrice(r.budget, null, true)}</td><td>${statusChip(r.status === 'broadcasting' ? 'open' : r.status === 'matched' ? 'booked' : r.status)}</td><td>${bk ? '<span class="linkbtn">Booking ›</span>' : ''}</td>
     </tr>`; }).join('');
@@ -1513,7 +1514,7 @@ function vPros(){
   ${proFilterChips()}
   ${!live.length ? `<div class="card"><div class="empty">No approved photographers yet.</div></div>` : `<div class="card tblwrap"><table>
     <thead><tr><th>Name</th><th>City</th><th>Rating</th><th>Shoots</th><th>Photos</th><th>Storage</th><th>Offers &amp; gear</th><th>Records</th><th>Status</th><th>Verified</th>${isSup() ? "<th>Commission</th>" : ""}</tr></thead>
-    <tbody>${live.map(p=>`<tr>
+    <tbody>${live.map(p=>`<tr class="rowlink" onclick="if(!event.target.closest('button,a,input,label,select'))openUser('${p.id}')" title="Open the full profile">
       <td style="font-weight:600">${esc(p.display_name||'—')}${(S.idName || {})[p.id] && S.idName[p.id].legal_name !== p.display_name ? `<div class="xs muted2" style="font-weight:400">ID name: ${esc(S.idName[p.id].legal_name)}</div>` : ""}${p.featured_until && Date.parse(p.featured_until) > Date.now() ? ' <span class="chip amber">★ Featured</span>' : ""}<div class="xs" style="color:var(--accent)">${esc(idOf(p.id))}</div><div class="xs muted2">${emailOf(p.id) ? esc(emailOf(p.id)) + " · " : ""}approved ${fmt(p.approved_at || p.created_at)}</div></td>
       <td class="muted">${esc(p.city||'—')}${p.state?', '+esc(p.state):''}</td>
       <td>${p.review_count ? Number(p.rating).toFixed(1)+'★ <span class="muted2">('+p.review_count+')</span>' : '<span class="muted2">No reviews</span>'}</td>
@@ -1915,7 +1916,7 @@ function vOffers(){
         ${O.referrals.top.map(t => `<tr><td>${esc(t.public_id)}</td><td>${esc(t.name || "—")}</td><td>${esc(t.role)}</td><td>${num(t.invited)}</td><td>${num(t.rewarded)}</td></tr>`).join("")}</tbody></table></div>` : ""}
     </div>
     ${(O.commission_overrides || []).length ? `<div class="sec mt24">Photographers with their own commission</div><div class="card tblwrap"><table><thead><tr><th>Photographer</th><th>Commission</th><th></th></tr></thead><tbody>
-      ${O.commission_overrides.map(c => `<tr><td>${esc(c.name)}</td><td>${Number(c.pct)}%</td><td style="text-align:right"><button class="btn sm" onclick="setPgCommission('${c.id}')">Change</button></td></tr>`).join("")}</tbody></table></div>` : ""}`;
+      ${O.commission_overrides.map(c => `<tr><td>${userLink(c.id, c.name)}</td><td>${Number(c.pct)}%</td><td style="text-align:right"><button class="btn sm" onclick="setPgCommission('${c.id}')">Change</button></td></tr>`).join("")}</tbody></table></div>` : ""}`;
 }
 async function setPgCommission(id){
   const p = (S.photographers || []).find(x => x.id === id) || {};
@@ -2046,8 +2047,8 @@ function vBooking(){
         ${b.status === "cancelled" ? kv("Cancelled", esc((b.cancelled_by || "—") + " · at " + (b.cancelled_from || "—"))) : ""}
         ${kv("Messages", esc(d.messages) + (d.last_message ? " · last " + when(d.last_message) : "") + (money ? ` <button class="linkbtn" onclick="openChat('${x.id}')">Read chat ›</button>` : ""))}</div>
       <div class="card"><div class="sec">People</div>
-        ${kv("Customer", esc(d.customer && d.customer.name) + (d.customer && d.customer.id ? ` <span class="xs" style="color:var(--accent)">${esc(d.customer.id)}</span>` : ""))}${kv("Customer email", esc(d.customer && d.customer.email))}${kv("Customer phone", esc(d.customer && d.customer.phone))}
-        ${kv("Photographer", esc(d.photographer && d.photographer.name) + (d.photographer && d.photographer.id ? ` <span class="xs" style="color:var(--accent)">${esc(d.photographer.id)}</span>` : ""))}${kv("Photographer email", esc(d.photographer && d.photographer.email))}
+        ${kv("Customer", (b.customer_id ? userLink(b.customer_id, d.customer && d.customer.name) : esc(d.customer && d.customer.name)) + (d.customer && d.customer.id ? ` <span class="xs" style="color:var(--accent)">${esc(d.customer.id)}</span>` : ""))}${kv("Customer email", esc(d.customer && d.customer.email))}${kv("Customer phone", esc(d.customer && d.customer.phone))}
+        ${kv("Photographer", (b.photographer_id ? userLink(b.photographer_id, d.photographer && d.photographer.name) : esc(d.photographer && d.photographer.name)) + (d.photographer && d.photographer.id ? ` <span class="xs" style="color:var(--accent)">${esc(d.photographer.id)}</span>` : ""))}${kv("Photographer email", esc(d.photographer && d.photographer.email))}
         ${kv("Payout UPI", esc(d.photographer && d.photographer.upi))}
         ${kv("Review", d.review ? esc(d.review.stars + "★ " + (d.review.comment || "")) : "Not rated yet")}</div>
     </div>
@@ -2291,6 +2292,7 @@ function cmpv(a, b){ if(a == null && b == null) return 0; if(a == null) return -
 function cell(c, r){
   const v = r[c[0]], t = c[2];
   if(typeof t === "function") return t(r);
+  const al = autoLinkCell(c, r); if(al) return al;
   if(v == null || v === "") return `<span class="muted2">—</span>`;
   if(t === "n") return num(v);
   if(t === "inr") return inr(v);
@@ -2314,7 +2316,7 @@ function dtable(id, title, cols, rows, o){
         ${rows.length ? `<button class="btn sm" onclick="tbCsv('${id}')">CSV</button>` : ""}</div></div>
     ${o.note ? `<div class="xs muted2 mt8">${o.note}</div>` : ""}
     ${shown.length ? `<div class="tblwrap mt8"><table class="dt"><thead><tr>${cols.map(c => `<th class="sortable" onclick="tbSort('${id}','${c[0]}')">${c[1]}${st.sort === c[0] ? (st.dir > 0 ? " ▲" : " ▼") : ""}</th>`).join("")}</tr></thead>
-      <tbody>${shown.map(r => `<tr ${o.click && o.click(r) ? `class="rowlink" onclick="${o.click(r)}"` : ""} ${o.rowCls ? `data-x="${o.rowCls(r) || ""}"` : ""}>${cols.map(c => `<td>${cell(c, r)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`
+      <tbody>${shown.map(r => `<tr ${(o.click ? o.click(r) : autoRowClick(r)) ? `class="rowlink" onclick="${o.click ? o.click(r) : autoRowClick(r)}"` : ""} ${o.rowCls ? `data-x="${o.rowCls(r) || ""}"` : ""}>${cols.map(c => `<td>${cell(c, r)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`
       : `<div class="xs muted2 mt8">${o.empty || "Nothing here for this period."}</div>`}
     ${list.length > st.limit ? `<button class="btn sm mt8" onclick="tbMore('${id}')">Show more (${num(list.length - st.limit)} left)</button>` : ""}
   </div>`;
@@ -2979,6 +2981,7 @@ function vUser360(){
       ${kpi(num(D.blocked_by), "Blocked by", num(D.blocks_made) + " blocked by them", D.blocked_by ? "hl" : "")}
       ${m ? kpi(num((D.reports || []).filter(r => r.direction === "about them").length), "Reports about them", "", (D.reports || []).some(r => r.direction === "about them" && (r.status === "open" || r.status === "reviewing")) ? "hl" : "") : ""}
     </div>
+    ${personTopHtml(D)}
     <div class="grid2 mt16">
       <div class="card"><div class="sec">Details</div>${kvs([["Email", m && p.email ? `<a href="mailto:${esc(p.email)}">${esc(p.email)}</a>` : ""], ["Phone", m && p.phone ? `<a href="tel:${esc(p.phone)}">${esc(p.phone)}</a>` : ""],
         ["City", esc([p.city, p.state, p.pincode].filter(Boolean).join(", "))], ["Member no.", num(p.member_no)], ["Account", esc(p.status) + (p.status_reason ? " — " + esc(p.status_reason) : "") + (p.status_until ? " until " + dt(p.status_until) : "")],
@@ -2995,6 +2998,7 @@ function vUser360(){
         ${kpi(num(g.jobs_done), "Shoots done")}${kpi(num(g.photos), "Portfolio items")}${kpi(g.is_online ? "Available" : "Off", "Right now")}${kpi(esc((g.categories || []).map(c => CAT_NAMES[c] || c).join(", ") || "—"), "Shoots offered")}
         ${isSup() ? `<button class="stat tap" onclick="editPgRate('${p.id}', ${JSON.stringify(g.display_name || p.name || "").replace(/"/g, "&quot;")}, ${g.commission_pct == null ? "null" : Number(g.commission_pct)})" title="Change this photographer's commission"><div class="v">${g.commission_pct != null ? Number(g.commission_pct) + "%" : "Standard"}</div><div class="l">Commission · change <span class="go">›</span></div></button>` : ""}${m && g.storage_quota ? kpi((Number(g.storage_quota) / 1048576).toFixed(0) + " MB", "Storage") : ""}${g.featured_until ? kpi(fmt(g.featured_until), "Featured until") : ""}${kpi(esc({ city: "Own city only", nearby: "Nearby cities", anywhere: "Anywhere in India" }[g.travel] || "Own city only"), "Travels for shoots")}</div></div>` : ""}
     </div>
+    ${g ? pgAllHtml(p.id) : ""}
     <div class="mt16">
       ${recordHtml(p)}
       ${sec("Timeline — everything they did (" + num((D.timeline || []).length) + ")", `<div class="tl">${(D.timeline || []).map(e => { const gg = evGroup(e.kind);
@@ -4894,6 +4898,153 @@ function storageCell(p){
   loadStoreUse(); const u = (S.storeUse || {})[p.id]; if(!u) return `<span class="xs muted2">…</span>`;
   const pct = u.quota ? Math.round(100 * u.used / u.quota) : 0, t = pctTone(pct);
   return `<div class="xs" style="min-width:120px"><b>${MB(u.used)}</b> of ${MB(u.quota)}${u.plan && u.plan !== "free" ? ` <span class="chip green">${esc(u.plan)}</span>` : ""}</div>${bar(pct, pct >= 70 ? t : "")}<div class="xs muted2">${pct}% used</div>`;
+}
+
+/* ===================== PEOPLE: ONE COMPLETE PAGE + CUSTOMER REMINDERS =====================
+   • Everyone page: "Customers who haven't finished their profile" with what's missing and an
+     email reminder (same as the photographers' list).
+   • A person's page (click any name or row anywhere) now has everything in one place: call /
+     WhatsApp / email, what's missing + reminder, and for photographers their photo, bio, both
+     names, approve / not approve, the whole portfolio, ID + face photos and gear — no hopping. */
+
+/* ---------- customers who haven't finished their profile ---------- */
+async function loadIncompleteCust(force){
+  if(S.loading_incc && !force) return; S.loading_incc = true;
+  const { data, error } = await sb.rpc("admin_incomplete_customers");
+  S.loading_incc = false;
+  S.incCust = error ? { err: /function/i.test(error.message) ? "This needs the latest database update — run supabase/snappro.sql in the Supabase SQL Editor." : error.message } : (data || []);
+  render();
+}
+function custIncompleteHtml(){
+  if(!moneyRole()) return "";
+  if(S.incCust === undefined){ loadIncompleteCust(); return `<div class="card mt16"><div class="xs muted2">Checking which customers haven't finished their profile…</div></div>`; }
+  const L = S.incCust; if(L.err) return `<div class="warn mt16">${esc(L.err)}</div>`;
+  if(!L.length) return `<div class="card mt16"><div class="sec" style="margin:0">Customers who haven't finished their profile</div><div class="xs muted2 mt8">Everyone has finished — nothing to send.</div></div>`;
+  const stale = L.filter(x => !x.profile_reminded_at || Date.now() - Date.parse(x.profile_reminded_at) > 3 * 864e5).length;
+  const lim = S.incCustLim || 50;
+  return `<details class="card mt16" ${S.incCustOpen ? "open" : ""} ontoggle="S.incCustOpen=this.open"><summary class="sec" style="cursor:pointer;margin:0">Customers who haven't finished their profile (${num(L.length)})</summary>
+    <div class="xs muted2 mt8">They signed up but can't book yet. A reminder email lists exactly what's missing and opens the app. Bulk emails skip anyone reminded in the last 3 days and send up to 100 at a time (the free email plan allows 300 a day).</div>
+    <div class="row mt12" style="flex-wrap:wrap;gap:8px"><button class="btn sm primary" ${stale ? "" : "disabled"} onclick="remindCustomers(null,${stale})">Email everyone not reminded in 3 days (${num(Math.min(stale, 100))}${stale > 100 ? " of " + num(stale) : ""})</button>
+      <button class="btn sm" onclick="copyIncCustEmails()">Copy emails</button>
+      <button class="btn sm" onclick="downloadCsv('customers-to-finish', (S.incCust || []).map(x => ({ id: x.public_id, name: x.name, email: x.email, city: x.city, joined: x.created_at, missing: (x.missing || []).join('; '), reminded: x.profile_reminded_at })))">Download CSV</button></div>
+    <div class="tblwrap mt12"><table><thead><tr><th>Customer</th><th>Missing</th><th>Shoots posted</th><th>Joined</th><th>Reminded</th><th></th></tr></thead><tbody>
+    ${L.slice(0, lim).map(x => `<tr class="rowlink" onclick="openUser('${x.id}')"><td><b>${esc(x.name && x.name !== "User" ? x.name : "No name yet")}</b> <span class="xs" style="color:var(--accent)">${esc(x.public_id || "")}</span><div class="xs muted2">${esc(x.email || "")}${x.city ? " · " + esc(x.city) : ""}</div></td>
+      <td>${(x.missing || []).map(m => `<span class="chip amber" style="margin:2px">${esc(m)}</span>`).join("")}</td>
+      <td>${num(x.requests || 0)}</td><td class="muted">${fmt(x.created_at)}</td>
+      <td class="xs muted2">${x.profile_reminded_at ? ago(x.profile_reminded_at) : "Never"}</td>
+      <td style="text-align:right"><button class="btn sm" onclick="event.stopPropagation();remindCustomers('${x.id}',1)">Email reminder</button></td></tr>`).join("")}</tbody></table></div>
+    ${L.length > lim ? `<button class="btn sm mt8" onclick="S.incCustLim=${lim + 100};render()">Show more (${num(L.length - lim)} left)</button>` : ""}
+  </details>`;
+}
+async function remindCustomers(id, n){
+  if(!id && !confirm("Email a reminder to " + Math.min(n, 100) + " customer" + (n === 1 ? "" : "s") + "? Each email lists what they still need to add.")) return;
+  const { data, error } = await sb.rpc("admin_remind_customers", { p_user: id, p_limit: 100 });
+  if(error){ S.err = error.message; render(); return; }
+  const sent = (data && data.sent) || 0, skipped = (data && data.skipped) || 0;
+  S.note = sent ? "Reminder email sent to " + sent + " customer" + (sent === 1 ? "" : "s") + "." : "";
+  if(skipped) S.err = (sent ? "" : "No emails went out. ") + "Emails aren't set up yet (Brevo key missing in Supabase Vault), so " + skipped + (skipped === 1 ? " person wasn't" : " people weren't") + " emailed.";
+  await loadIncompleteCust(true);
+  if(id && S.u360) loadPersonMissing(id, true);
+}
+function copyIncCustEmails(){
+  const t = (S.incCust || []).map(x => x.email).filter(Boolean).join(", ");
+  try{ navigator.clipboard.writeText(t); S.note = "Emails copied."; }catch(e){ prompt("Copy these emails:", t); }
+  render();
+}
+
+/* ---------- a person's page: contact, what's missing, reminder ---------- */
+async function loadPersonMissing(id, force){
+  S.pmiss = S.pmiss || {};
+  if(S.pmiss[id] !== undefined && !force) return;
+  S.pmiss[id] = null;
+  const { data, error } = await sb.rpc("admin_person_missing", { p_user: id });
+  S.pmiss[id] = error ? { err: error.message } : data;
+  render();
+}
+async function remindPerson(id, role){
+  if(role === "photographer"){
+    const { data, error } = await sb.rpc("admin_remind_photographers", { p_pg: id });
+    if(error){ S.err = error.message; render(); return; }
+    S.note = data ? "Reminder email sent." : "Nothing was sent — they may have nothing missing.";
+    S.incomplete = undefined; loadPersonMissing(id, true); return;
+  }
+  return remindCustomers(id, 1);
+}
+function personTopHtml(D){
+  const p = D.profile, m = D.money !== false && moneyRole(), canSend = S.me.role !== "manager";
+  const phone = p.phone ? String(p.phone).replace(/\D/g, "").replace(/^(\d{10})$/, "91$1") : "";
+  const M = (S.pmiss || {})[p.id];
+  if(M === undefined && (p.role === "photographer" || m)) setTimeout(() => loadPersonMissing(p.id));
+  const contact = m ? `<div class="row" style="flex-wrap:wrap;gap:6px">
+      ${phone ? `<a class="btn sm" href="tel:+${esc(phone)}">Call ${esc(p.phone)}</a><a class="btn sm" href="https://wa.me/${esc(phone)}" target="_blank" rel="noopener">WhatsApp</a>` : `<span class="chip amber">No mobile number</span>`}
+      ${p.email ? `<a class="btn sm" href="mailto:${esc(p.email)}">Email</a>` : ""}
+      ${typeof openNote === "function" ? `<button class="btn sm" onclick="openNote('${p.id}',${esc(JSON.stringify(p.name || ""))})">Add call note</button>` : ""}</div>` : "";
+  let check = "";
+  if(M === null || (M === undefined && (p.role === "photographer" || m))) check = `<div class="xs muted2">Checking their profile…</div>`;
+  else if(M && M.err) check = "";
+  else if(M){
+    const miss = M.missing || [];
+    check = !miss.length ? `<span class="chip green">Profile complete</span>`
+      : `<div class="xs muted2">${p.role === "photographer" ? "Before they can send quotes they still need:" : "Before they can book they still need:"}</div>
+         <div class="mt8">${miss.map(x => `<span class="chip amber" style="margin:2px">${esc(x)}</span>`).join("")}</div>
+         <div class="row mt8" style="flex-wrap:wrap;gap:8px">${canSend && M.can_remind ? `<button class="btn sm primary" onclick="remindPerson('${p.id}','${p.role}')">Email them what's missing</button>` : ""}
+           <span class="xs muted2">${M.reminded_at ? "Last reminded " + ago(M.reminded_at) : "Never reminded"}</span></div>`;
+  }
+  if(!contact && !check) return "";
+  return `<div class="grid2 mt16">${contact ? `<div class="card"><div class="sec">Contact</div>${contact}</div>` : ""}${check ? `<div class="card"><div class="sec">Profile checklist</div>${check}</div>` : ""}</div>`;
+}
+
+/* ---------- photographer: everything in one place ---------- */
+async function pgDecide(id, status){ await decide(id, status); if(S.u360 && S.u360.data) openUser(id); }
+function pgAllHtml(id){
+  const p = pgById(id); if(!p || !p.display_name) return "";
+  if(S.kycAll === undefined && typeof loadKycAll === "function"){ S.kycAll = null; setTimeout(loadKycAll); }
+  const canDecide = S.me.role !== "manager", list = p.portfolio || [], ident = (S.idName || {})[id] || {};
+  const isVid = u => /\.(mp4|webm|mov|m4v)(\?|$)/i.test(u);
+  const st = p.approval_status;
+  const decideHtml = !canDecide ? "" : st === "approved" ? `<span class="chip green">Approved ${p.approved_at ? fmt(p.approved_at) : ""}</span>`
+    : S.rejecting === id ? `<div class="grow" style="min-width:260px"><textarea id="rejWhy-${id}" class="input" rows="2" placeholder="What should they fix? (they get this by email)"></textarea>
+        <div class="row mt8"><button class="btn sm danger" onclick="pgDecide('${id}','rejected')">Send — not approved</button><button class="btn sm" onclick="S.rejecting=null;render()">Cancel</button></div></div>`
+    : `<button class="btn sm primary" ${S.busyId === id ? "disabled" : ""} onclick="pgDecide('${id}','approved')">Approve</button>
+       <button class="btn sm" onclick="S.rejecting='${id}';render()">Not approved…</button>`;
+  const sub = (t, inner) => `<div class="sec mt16">${t}</div>${inner}`;
+  return `<div class="card mt16" style="grid-column:1/-1">
+    <div class="between" style="flex-wrap:wrap;gap:8px"><div class="sec" style="margin:0">Photographer profile — everything in one place</div>
+      <div class="row" style="flex-wrap:wrap;gap:6px">${st !== "approved" ? `<span class="chip ${st === "rejected" ? "red" : "amber"}">${st === "rejected" ? "Not approved" : "Waiting for approval"}</span>` : ""}${decideHtml}</div></div>
+    ${p.review_note && st === "rejected" ? `<div class="xs muted2 mt8">Reason sent: ${esc(p.review_note)}</div>` : ""}
+    <div class="row mt12" style="gap:16px;align-items:flex-start;flex-wrap:wrap">
+      ${p.photo_url ? `<a href="${esc(p.photo_url)}" target="_blank" rel="noopener"><img src="${esc(p.photo_url)}" alt="Profile photo" style="width:96px;height:96px;border-radius:50%;object-fit:cover;border:1px solid var(--line, #333)"></a>` : `<span class="chip amber">No profile photo yet</span>`}
+      <div class="grow" style="min-width:240px">${kvs([
+        ["Customers see", esc(p.display_name)],
+        ["Name as on their ID", ident.legal_name ? esc(ident.legal_name) : '<span class="chip amber">Not added</span>'],
+        ["Business name", esc(ident.business_name || "")],
+        ["Bio", p.bio ? `<span style="white-space:pre-wrap">${esc(p.bio)}</span>` : '<span class="chip amber">No bio</span>'],
+        ["Shoots offered", esc((p.categories || []).map(c => CAT_NAMES[c] || c).join(", "))],
+        ["Offers", esc((typeof SVC_NAMES !== "undefined" && SVC_NAMES[p.services || "photo"]) || "")],
+        ["Experience", p.years_exp ? esc(p.years_exp) + " years" : ""],
+        ["Based in", esc([p.city, p.state, p.pincode].filter(Boolean).join(", "))],
+        ["Signed up", p.submitted_at || p.created_at ? dt(p.submitted_at || p.created_at) : ""]])}</div>
+    </div>
+    ${sub(`Portfolio (${list.length})`, list.length ? `<div class="pfgrid mt8">${list.map((u, i) => `<button class="pfi" title="Open item ${i + 1}" onclick="pfOpen('${id}',${i})">${isVid(u) ? `<video src="${esc(u)}#t=0.1" preload="metadata" muted></video><i>Video</i>` : `<img src="${esc(u)}" loading="lazy" alt="Portfolio ${i + 1}">`}</button>`).join("")}</div><div class="xs muted2 mt8">Click any item to open it full screen.</div>` : `<div class="xs muted2">Nothing uploaded yet.</div>`)}
+    ${sub("ID and face check", typeof kycBox === "function" ? kycBox(p, canDecide) : "")}
+    ${sub("Gear", typeof gearDocHtml === "function" ? gearDocHtml(p) : "")}
+  </div>`;
+}
+
+/* ---------- names and rows clickable in every table ---------- */
+const NAME_ID = { customer_name: "customer_id", photographer_name: "photographer_id", user_name: "user_id", other_name: "other_id", pg_name: "photographer_id", display_name: "photographer_id" };
+function autoLinkCell(c, r){
+  if(typeof c[2] === "function") return null;
+  const k = c[0], idk = NAME_ID[k] || (k === "name" ? (r.user_id ? "user_id" : r.public_id && r.id ? "id" : null) : null);
+  if(idk && r[idk] && r[k]) return userLink(r[idk], r[k]);
+  if(k === "booking_id" && r.booking_id) return bkLink(r.booking_id);
+  return null;
+}
+function autoRowClick(r){
+  if(r.booking_id) return `openBooking('${esc(r.booking_id)}')`;
+  if(r.user_id) return `openUser('${esc(r.user_id)}')`;
+  if(r.public_id && r.id) return `openUser('${esc(r.id)}')`;
+  return "";
 }
 
 /* ============================ render ========================== */
