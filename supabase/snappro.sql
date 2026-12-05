@@ -8708,6 +8708,102 @@ revoke all on function public.admin_portfolio_exported(uuid, int, int) from publ
 grant execute on function public.admin_portfolio_exported(uuid, int, int) to authenticated;
 -- <<< 8z2 portfolio export
 
+-- >>> 8z3 match
+-- ============================================================
+-- 8z3. MATCH PHOTOGRAPHERS TO REQUESTS (admin)
+--     For every open request: which photographers are within N km (default 100) of the shoot city,
+--     whether they do this kind of shoot, can quote right now, are free at that time, already quoted —
+--     with their mobile number so staff can call them. Distances are city to city (213 Indian cities);
+--     for towns not on the list, same city / same state is used instead. Access → "Cities & call list".
+-- ============================================================
+
+-- the photographers worth calling for one request
+create or replace function public._match_rows(r public.requests, p_km int, p_pending boolean)
+returns table (id uuid, name text, phone text, email text, city text, state text, km numeric, same_city boolean,
+               travel text, travel_km int, covers boolean, does_category boolean, does_service boolean, gear_ok boolean,
+               approval_status text, missing text[], is_online boolean, busy boolean, quoted int, rating numeric,
+               review_count int, jobs_done int, last_seen_at timestamptz, last_note text, last_note_at timestamptz)
+language sql stable security definer set search_path = public
+as $$
+  with g as (
+    select g.*, coalesce(g.city, p.city) gcity, coalesce(g.state, p.state) gstate, p.phone, p.last_seen_at plast, u.email uemail,
+           public._city_km(coalesce(g.city, p.city), r.city) dkm
+    from public.photographers g join public.profiles p on p.id = g.id join auth.users u on u.id = g.id
+    where (g.approval_status = 'approved' or (p_pending and g.approval_status = 'pending'))
+      and g.display_name <> 'Deleted photographer' and g.id <> r.customer_id
+      and not public.is_blocked(g.id) and not public._blocked_pair(g.id, r.customer_id))
+  select g.id, g.display_name, g.phone, g.uemail, g.gcity, g.gstate,
+         case when lower(trim(coalesce(g.gcity, ''))) = lower(trim(coalesce(r.city, ''))) then 0 else g.dkm end,
+         lower(trim(coalesce(g.gcity, ''))) = lower(trim(coalesce(r.city, ''))),
+         coalesce(g.travel, 'city'), g.travel_km,
+         public._pg_covers_km(g.travel, g.travel_km, g.gcity, g.gstate, r.city, r.state),
+         cardinality(coalesce(g.categories, '{}')) = 0 or r.category = any(g.categories),
+         public._svc_ok(g.services, r.service),
+         not coalesce(r.needs_pro, false) or public._gear_pro(g.gear),
+         g.approval_status, public._pg_missing(g.id), coalesce(g.is_online, false),
+         exists (select 1 from public.bookings b
+                  where b.photographer_id = g.id and b.status not in ('cancelled','pending_payment') and b.start_at is not null
+                    and tstzrange(b.start_at, b.start_at + make_interval(hours => coalesce(b.duration_hrs, 2)))
+                        && tstzrange(coalesce(r.start_at, r.created_at), coalesce(r.start_at, r.created_at) + make_interval(hours => coalesce(r.duration_hrs, 2))))
+           or exists (select 1 from public.busy_blocks k
+                       where k.photographer_id = g.id
+                         and tstzrange(k.starts_at, k.ends_at) && tstzrange(coalesce(r.start_at, r.created_at), coalesce(r.start_at, r.created_at) + make_interval(hours => coalesce(r.duration_hrs, 2)))),
+         (select o.price from public.offers o where o.request_id = r.id and o.photographer_id = g.id order by o.created_at desc limit 1),
+         g.rating, coalesce(g.review_count, 0), coalesce(g.jobs_done, 0), g.plast,
+         (select n.outcome || coalesce(' — ' || n.note, '') from public.admin_contact_notes n where n.user_id = g.id order by n.created_at desc limit 1),
+         (select max(n.created_at) from public.admin_contact_notes n where n.user_id = g.id)
+  from g
+  where coalesce(p_km, 0) <= 0
+     or lower(trim(coalesce(g.gcity, ''))) = lower(trim(coalesce(r.city, '')))
+     or g.dkm <= p_km
+     or (g.dkm is null and lower(trim(coalesce(g.gstate, ''))) = lower(trim(coalesce(r.state, ''))) and coalesce(r.state, '') <> '')
+$$;
+revoke all on function public._match_rows(public.requests, int, boolean) from public, anon, authenticated;
+
+-- open requests (or ones that closed in the last 7 days without a booking), with how many photographers are near
+create or replace function public.admin_match_requests(p_scope text default 'open', p_km int default 100)
+returns jsonb language plpgsql stable security definer set search_path = public
+as $$
+begin
+  if not public.staff_can('cities') then raise exception 'You don''t have access to this. Ask the owner to allow it in Access.'; end if;
+  return (select coalesce(jsonb_agg(z order by z.start_at nulls last), '[]') from (
+    select r.id, r.customer_id, r.customer_name, r.category, r.service, coalesce(r.needs_pro, false) needs_pro, r.city, r.state, r.pincode,
+           r.start_at, r.duration_hrs, r.budget, r.expires_at, r.status, r.created_at, r.urgency,
+           (select count(*) from public.offers o where o.request_id = r.id) quotes,
+           (select count(*) from public._match_rows(r, p_km, false) m where m.does_category and m.does_service and m.gear_ok) nearby,
+           (select count(*) from public._match_rows(r, p_km, false) m where m.does_category and m.does_service and m.gear_ok and cardinality(m.missing) = 0 and not m.busy) ready
+    from public.requests r
+    where case when p_scope = 'missed'
+               then r.created_at > now() - interval '7 days' and (r.status <> 'broadcasting' or r.expires_at <= now())
+                    and not exists (select 1 from public.bookings b where b.request_id = r.id and b.status <> 'cancelled')
+                    and r.status <> 'cancelled'
+               else r.status = 'broadcasting' and r.expires_at > now() end) z);
+end $$;
+revoke all on function public.admin_match_requests(text, int) from public, anon;
+grant execute on function public.admin_match_requests(text, int) to authenticated;
+
+create or replace function public.admin_match_request(p_request uuid, p_km int default 100, p_pending boolean default false)
+returns jsonb language plpgsql stable security definer set search_path = public
+as $$
+declare r public.requests; people boolean := public.staff_can('people');
+begin
+  if not public.staff_can('cities') then raise exception 'You don''t have access to this. Ask the owner to allow it in Access.'; end if;
+  select * into r from public.requests where id = p_request;
+  if not found then raise exception 'No such request'; end if;
+  return jsonb_build_object(
+    'request', jsonb_build_object('id', r.id, 'customer_id', r.customer_id, 'customer_name', r.customer_name, 'category', r.category, 'service', r.service,
+       'needs_pro', coalesce(r.needs_pro, false), 'city', r.city, 'state', r.state, 'pincode', r.pincode, 'start_at', r.start_at, 'duration_hrs', r.duration_hrs,
+       'budget', r.budget, 'expires_at', r.expires_at, 'status', r.status, 'quotes', (select count(*) from public.offers o where o.request_id = r.id),
+       'city_known', exists (select 1 from public.city_geo c where c.name = lower(trim(coalesce(r.city, ''))))),
+    'km', p_km,
+    'photographers', (select coalesce(jsonb_agg(to_jsonb(m) - case when people then '' else 'email' end
+        order by (m.does_category and m.does_service and m.gear_ok) desc, (cardinality(m.missing) = 0 and not m.busy) desc, m.km asc nulls last, m.rating desc nulls last), '[]')
+      from public._match_rows(r, p_km, p_pending) m));
+end $$;
+revoke all on function public.admin_match_request(uuid, int, boolean) from public, anon;
+grant execute on function public.admin_match_request(uuid, int, boolean) to authenticated;
+-- <<< 8z3 match
+
 -- =====================================================================
 -- 9. ONE-OFF CLEAN-UP
 -- =====================================================================
@@ -8809,4 +8905,5 @@ select
   exists (select 1 from pg_class where relname = 'photographer_identity')   as pg_identity_ready,
   exists (select 1 from pg_proc where proname = 'admin_remind_customers')   as cust_remind_ready,
   exists (select 1 from pg_proc where proname = 'admin_access_set')   as access_ready,
-  exists (select 1 from pg_proc where proname = 'admin_portfolio_exported')   as portfolio_export_ready;
+  exists (select 1 from pg_proc where proname = 'admin_portfolio_exported')   as portfolio_export_ready,
+  exists (select 1 from pg_proc where proname = 'admin_match_request')   as match_ready;

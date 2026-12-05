@@ -3165,6 +3165,7 @@ function navGroups(){
       c("insights") && ["referrals", "gift", "Invites & referrals", "Friends inviting friends"] ] },
     { t: "Shoots", items: [
       c("shoots") && ["requests", "bolt", "Shoot requests", "What customers have asked for"],
+      c("cities") && ["match", "target", "Match photographers", "Who's near each open request — call them", (S.matchList && S.matchList.scope === "open" && S.matchList.rows || []).filter(r => !r.quotes).length],
       c("shoots") && ["bookings", "cal", "Bookings", "Every booked shoot"],
       c("insights") && ["ops", "gear", "Operations", "Speed, cancellations, cities"],
       c("shoots") && ["timeline", "clock", "Live timeline", "Everything that happens, as it happens"] ] },
@@ -3245,12 +3246,13 @@ function tabContent(){
   const V = { users: vUsers, bookings: vBookings, payments: vPayments, payouts: vPayouts, requests: vRequests, pros: vPros, offers: vOffers, activity: vActivity, team: vTeam,
               leads: vLeads, marketing: vMarketing, finance: vFinance, ops: vOps, customers: vCustomers, referrals: vReferrals, trust: vTrust, timeline: vTimeline,
               cities: vCities, health: vHealth, system: vSystem, compliance: vCompliance,
-              access: vAccess, departments: vDepartments, usage: vUsage, segments: vSegments, map: vMap, adspend: vAdspend, retention: vRetention, scorecard: vScorecard, quality: vQuality, financepack: vFinancePack };
+              access: vAccess, match: vMatch, departments: vDepartments, usage: vUsage, segments: vSegments, map: vMap, adspend: vAdspend, retention: vRetention, scorecard: vScorecard, quality: vQuality, financepack: vFinancePack };
   if(S.tab !== "overview" && !navItem(S.tab)) return vNoAccess();
   return V[S.tab] ? V[S.tab]() : vAttention() + (can("company") ? vOverview() : vStaffHome());
 }
 /* one line about every page, and a tip */
 const PAGE_HELP = {
+  match: ["Every open request with the photographers near it — who fits, who can quote now, who's free. Call them and ask them to send a price.", "Change the distance at the top (25 km to all India). Click a request to see its photographers."],
   access: ["Only you (the owner) see this page. Choose exactly what each staff role can see and do.", "Tick to allow, untick to take away. It's saved straight away and checked by the database too."],
   overview: ["Today at a glance. Anything that needs a decision is at the top.", "Click any number to see the people, bookings or payments behind it."],
   users: ["Every customer and photographer. Click a row to see everything about that person.", "Search by name, phone, email, city or SnapPro ID (SPC… customers, SPP… photographers)."],
@@ -5074,8 +5076,8 @@ const ACCESS = [
     d: "Change anyone's name, mobile number, city, UPI IDs and photographer details from their page. Every change is saved to the Staff activity log." },
   { g: "People", k: "remind", t: "Send reminder emails",
     d: "Email customers and photographers exactly what's missing from their profile — one person, or everyone not reminded in the last 3 days." },
-  { g: "People", k: "cities", t: "Cities & call list",
-    d: "Opens Cities: customers and photographers city by city, where there are gaps, the call list with phone numbers, call notes and follow-ups." },
+  { g: "People", k: "cities", t: "Cities, call list & matching",
+    d: "Opens Cities (customers and photographers city by city, gaps, the call list with phone numbers, call notes and follow-ups) and Match photographers (every open request with the photographers within 25–500 km of it, whether they fit and can quote, with Call and WhatsApp buttons)." },
   { g: "People", k: "insights", t: "Customer insights, leads & referrals",
     d: "Opens Customer insights (who books, who comes back), Leads (where sign-ups come from — Google, ads, invites), Invites & referrals (and changing the referral program) and Operations (speed, cancellations by city)." },
   { g: "Photographers", k: "photographers", t: "See photographers",
@@ -5234,6 +5236,84 @@ function pfExportBtn(id){
   const p = pgById(id), n = (p.portfolio || []).length, x = S.pfx && S.pfx.id === id ? S.pfx : null;
   if(!n) return "";
   return `<button class="btn sm" ${x || (S.pfx && S.pfx.busy) ? "disabled" : ""} onclick="event.stopPropagation();exportPortfolio('${id}')">${x ? "Downloading " + x.done + " of " + x.total + "…" : "Download all (" + n + ") as ZIP"}</button>`;
+}
+
+/* ===================== MATCH PHOTOGRAPHERS TO REQUESTS =====================
+   Every open request with the photographers near it (default 100 km): who does this kind of shoot,
+   who can quote right now, who's free then, who already quoted — and Call / WhatsApp / note buttons. */
+
+const MATCH_KM = [[25, "25 km"], [50, "50 km"], [100, "100 km"], [200, "200 km"], [500, "500 km"], [0, "All India"]];
+const SVC_LBL = { photo: "Photos", video: "Video", both: "Photos + video" };
+async function loadMatch(force){
+  const km = S.mKm == null ? 100 : S.mKm, scope = S.mScope || "open";
+  if(S.matchList && !force && S.matchList.km === km && S.matchList.scope === scope) return;
+  S.matchList = { km, scope, busy: true, rows: (S.matchList && S.matchList.rows) || null };
+  const { data, error } = await sb.rpc("admin_match_requests", { p_scope: scope, p_km: km });
+  S.matchList = { km, scope, rows: error ? null : data || [], err: error ? (/function/i.test(error.message) ? "This needs the latest database update — run supabase/snappro.sql in the Supabase SQL Editor." : error.message) : null };
+  render();
+}
+async function openMatch(id){
+  const km = S.mKm == null ? 100 : S.mKm;
+  S.mOpen = id; S.mRes = { id, busy: true }; render();
+  const { data, error } = await sb.rpc("admin_match_request", { p_request: id, p_km: km, p_pending: !!S.mPending });
+  if(S.mOpen !== id) return;
+  S.mRes = error ? { id, err: error.message } : { id, ...data };
+  render();
+}
+function closesIn(t){ const m = Math.max(0, Math.round((Date.parse(t) - Date.now()) / 60000)); return m < 60 ? m + " min" : m < 1440 ? Math.round(m / 60) + " h" : Math.round(m / 1440) + " days"; }
+function setMatchKm(k){ S.mKm = k; loadMatch(true); if(S.mOpen) openMatch(S.mOpen); }
+function waMatchText(m, r){
+  const first = String(m.name || "").split(" ")[0] || "there";
+  return encodeURIComponent(`Hi ${first}, this is SnapPro. A customer in ${r.city || "your area"} needs a ${(CAT_NAMES[r.category] || r.category || "").toLowerCase()} ${r.service === "video" ? "videographer" : "photographer"}${r.start_at ? " on " + new Date(r.start_at).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" }) : ""}. Open the SnapPro app to see it and send your price: https://snappro.in/app.html`);
+}
+function matchRowsHtml(R){
+  const r = R.request, L = R.photographers || [];
+  if(!L.length) return `<div class="xs muted2 mt12">No photographers within ${R.km ? R.km + " km" : "India"} of ${esc(r.city || "this city")}${S.mPending ? "" : " (approved ones)"}. Try a bigger distance${S.mPending ? "" : " or include photographers still in review"}.</div>`;
+  const ok = m => m.does_category && m.does_service && m.gear_ok;
+  return `<div class="tblwrap mt12"><table><thead><tr><th>Photographer</th><th>Distance</th><th>Fits this shoot?</th><th>Can quote now?</th><th>Last call</th><th></th></tr></thead><tbody>
+    ${L.map(m => { const ph = m.phone ? String(m.phone).replace(/\D/g, "").replace(/^(\d{10})$/, "91$1") : "";
+      const fit = [m.does_category ? `<span class="chip green">Does ${esc(CAT_NAMES[r.category] || r.category)}</span>` : `<span class="chip amber">Doesn't list ${esc(CAT_NAMES[r.category] || r.category)}</span>`,
+        m.does_service ? "" : `<span class="chip amber">No ${esc((SVC_LBL[r.service] || r.service || "").toLowerCase())}</span>`,
+        m.gear_ok ? "" : `<span class="chip amber">No pro camera</span>`,
+        m.covers ? "" : `<span class="chip" title="Their travel setting doesn't include ${esc(r.city || "")}, so the app won't show them this request">Outside their travel range</span>`].filter(Boolean).join(" ");
+      const now = m.quoted != null ? `<span class="chip green">Quoted ${inr(m.quoted)}</span>`
+        : m.busy ? `<span class="chip red">Busy then</span>`
+        : (m.missing || []).length ? `<span class="chip amber" title="${esc((m.missing || []).join(", "))}">Missing ${(m.missing || []).length} thing${(m.missing || []).length === 1 ? "" : "s"}</span>`
+        : `<span class="chip green">Ready</span>`;
+      return `<tr ${ok(m) ? "" : 'style="opacity:.75"'}>
+        <td>${userLink(m.id, m.name)}${m.approval_status !== "approved" ? ' <span class="chip amber">In review</span>' : ""}<div class="xs muted2">${esc(m.city || "—")}${m.rating ? " · " + Number(m.rating).toFixed(1) + "★ (" + num(m.review_count) + ")" : ""} · ${num(m.jobs_done)} shoots · ${m.is_online ? "available" : "away"}${m.last_seen_at ? " · seen " + ago(m.last_seen_at) : ""}</div></td>
+        <td><b>${m.same_city ? "Same city" : m.km != null ? num(Math.round(m.km)) + " km" : "—"}</b>${m.km == null && !m.same_city ? '<div class="xs muted2">same state</div>' : ""}</td>
+        <td>${fit}</td><td>${now}</td>
+        <td class="xs muted2">${m.last_note_at ? ago(m.last_note_at) + "<div>" + esc(String(m.last_note || "").replace(/_/g, " ").slice(0, 80)) + "</div>" : "Never"}</td>
+        <td style="text-align:right;white-space:nowrap">${ph ? `<a class="btn sm" href="tel:+${esc(ph)}">Call</a> <a class="btn sm" target="_blank" rel="noopener" href="https://wa.me/${esc(ph)}?text=${waMatchText(m, r)}">WhatsApp</a>` : '<span class="xs muted2">No number</span>'}
+          <button class="btn sm" onclick="openNote('${m.id}',${esc(JSON.stringify(m.name || ""))})">Note</button></td></tr>`; }).join("")}
+    </tbody></table></div>`;
+}
+function vMatch(){
+  const km = S.mKm == null ? 100 : S.mKm, scope = S.mScope || "open";
+  if(!S.matchList || S.matchList.km !== km || S.matchList.scope !== scope) setTimeout(() => loadMatch());
+  const M = S.matchList || {}, rows = M.rows;
+  const head = `<div class="between" style="flex-wrap:wrap;gap:10px">
+      <div class="tabs" style="width:fit-content;flex-wrap:wrap">${[["open", "Open requests"], ["missed", "Closed without a booking (7 days)"]].map(([k, l]) => `<button class="tab ${scope === k ? "on" : ""}" onclick="S.mScope='${k}';S.mOpen=null;S.mRes=null;loadMatch(true)">${l}</button>`).join("")}</div>
+      <div class="row" style="flex-wrap:wrap;gap:6px"><span class="xs muted2">Within</span>${MATCH_KM.map(([k, l]) => `<button class="btn sm ${km === k ? "primary" : ""}" onclick="setMatchKm(${k})">${l}</button>`).join("")}</div></div>
+    <label class="xs muted mt12" style="display:flex;gap:8px;align-items:center"><input type="checkbox" ${S.mPending ? "checked" : ""} onchange="S.mPending=this.checked;if(S.mOpen)openMatch(S.mOpen)"> Include photographers still in review</label>
+    <div class="xs muted2 mt8">Distance is city to city. “Ready” = approved, nothing missing and free at that time. Call the ones who fit, ask them to open the app and send a price.</div>`;
+  if(M.err) return head + `<div class="warn mt12">${esc(M.err)}</div>`;
+  if(!rows) return head + `<div class="empty">Loading…</div>`;
+  if(!rows.length) return head + `<div class="card mt12"><div class="empty">${scope === "open" ? "No open requests right now." : "No requests closed without a booking in the last 7 days."}</div></div>`;
+  return head + `<div class="stackc mt12">${rows.map(r => { const open = S.mOpen === r.id, R = open ? S.mRes : null;
+    return `<div class="card" style="${open ? "border-color:var(--accent)" : ""}">
+      <div class="between" style="flex-wrap:wrap;gap:10px;cursor:pointer" onclick="${open ? "S.mOpen=null;S.mRes=null;render()" : `openMatch('${r.id}')`}">
+        <div><div class="h3" style="margin:0"><b>${esc(CAT_NAMES[r.category] || r.category)}</b> · ${esc(SVC_LBL[r.service] || "Photos")}${r.needs_pro ? ' <span class="chip">Pro camera</span>' : ""} · ${esc(r.city || "—")}${r.pincode ? " " + esc(r.pincode) : ""}</div>
+          <div class="xs muted2 mt8">${r.start_at ? when(r.start_at) : "As soon as possible"} · ${num(r.duration_hrs || 2)} h · budget ${dualPrice(r.budget, null, true)} · ${userLink(r.customer_id, r.customer_name || "Customer")}${scope === "open" && r.expires_at ? " · closes in " + closesIn(r.expires_at) : ""}</div></div>
+        <div class="row" style="gap:6px;flex-wrap:wrap">
+          <span class="chip ${r.quotes ? "green" : "amber"}">${num(r.quotes)} quote${r.quotes === 1 ? "" : "s"}</span>
+          <span class="chip ${r.nearby ? "" : "red"}">${num(r.nearby)} nearby</span>
+          <span class="chip ${r.ready ? "green" : ""}">${num(r.ready)} ready</span>
+          <span class="btn sm">${open ? "Hide" : "Show photographers"}</span></div></div>
+      ${open ? (!R || R.busy ? `<div class="xs muted2 mt12">Finding photographers…</div>` : R.err ? `<div class="warn mt12">${esc(R.err)}</div>`
+        : (R.request && !R.request.city_known ? `<div class="xs muted2 mt12">We don't have map coordinates for “${esc(R.request.city || "")}”, so this shows photographers in the same city or state.</div>` : "") + matchRowsHtml(R)) : ""}
+    </div>`; }).join("")}</div>`;
 }
 
 /* ============================ render ========================== */
