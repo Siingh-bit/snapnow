@@ -1223,7 +1223,7 @@ async function q(promise){
 
 const PG_COLS = "id,display_name,photo_url,city,state,pincode,bio,categories,years_exp,price_multiplier,rating,review_count,jobs_done,is_online,is_verified,portfolio,created_at,approval_status,review_note,featured_until,travel,travel_km,services,gear,services_confirmed_at,gear_verified_at,gear_photo";
 const REQ_COLS = "id,customer_id,customer_name,category,urgency,duration_hrs,city,state,pincode,budget,deliverables,notes,status,start_at,expires_at,created_at,service,needs_pro";
-const BK_COLS = "id,request_id,offer_id,customer_id,photographer_id,customer_name,photographer_name,category,start_at,duration_hrs,city,pincode,address,price,status,created_at,updated_at,commission_pct,commission_amount,photographer_amount,payment_status,paid_at,payout_status,payout_at,cancelled_from,cancelled_by,advance_amount,balance_amount,balance_status,balance_paid_at,discount_amount,call_token";
+const BK_COLS = "id,request_id,offer_id,customer_id,photographer_id,customer_name,photographer_name,category,start_at,duration_hrs,city,pincode,address,price,status,created_at,updated_at,commission_pct,commission_amount,photographer_amount,payment_status,paid_at,payout_status,payout_at,cancelled_from,cancelled_by,advance_amount,balance_amount,balance_status,balance_paid_at,discount_amount,call_token,delivery_due_at,delivered_at";
 
 const api = {
   async uid(){ const { data } = await sb.auth.getSession(); return data && data.session ? data.session.user.id : null; },
@@ -1806,6 +1806,7 @@ function googleBtn(label){
     <div class="or-line"><span>or use your email</span></div>`;
 }
 async function googleSignIn(){
+  if(S.auth && S.auth.step === "signup" && needAgree()) return;
   if(!(await ensureSb())){ S.auth.err = NO_CONN; render(); return; }
   try{ localStorage.setItem("snappro.oauthType", S.auth.type || ""); }catch(e){}
   S.auth.busy = true; S.auth.err = null; render();
@@ -1824,6 +1825,7 @@ function vSignup(){
   <div class="pad">
     <div class="h2">Create your account</div>
     <div class="sm muted mt4">${IOS_APP ? "Use your email — we'll send a 6-digit code to confirm it's you." : "Fastest: continue with your Google account. Or use your email — we'll send a 6-digit code to confirm it's you."}</div>
+    ${consentBoxesHtml()}
     <div class="mt16">${googleBtn("Continue with Google")}</div>
     <div class="field"><label for="authEmail">Email address</label>
       <input id="authEmail" class="input" type="email" inputmode="email" autocomplete="email" autocapitalize="off" spellcheck="false"
@@ -1840,6 +1842,7 @@ async function submitSignup(){
   const email = (S.auth.email || "").trim().toLowerCase();
   if(!EMAIL_RE.test(email)){ S.auth.err = "Enter a valid email address."; render(); return; }
   if(pwBlock(true)) return;
+  if(needAgree()) return;
   if(!(await ensureSb())){ S.auth.err = NO_CONN; render(); return; }
   S.auth.busy = true; S.auth.err = null; render();
   const { data, error } = await sb.auth.signUp({ email, password: PW.pw });
@@ -2065,6 +2068,7 @@ function enterApp(){
   startPolling();
   if(S.returnOrder && isCustomer()){ const o = S.returnOrder; S.returnOrder = null; push("payResult", { order: o }); }
   if(typeof trackVisit === "function") trackVisit();   // links today's visit to the account
+  if(typeof syncConsent === "function") syncConsent();   // DPDP: consent record + one-time privacy notice
 }
 
 /* ---------- first-time setup ---------- */
@@ -2721,6 +2725,7 @@ function vBooking(p){
         <div class="row gap8 mt8"><button class="btn sm grow" onclick="S.editAddr=null;render()">Cancel</button><button class="btn sm primary grow" onclick="saveAddr('${b.id}')">Save address</button></div>`
         : (b.status === "confirmed" || unpaid) ? `<div class="right mt6"><button class="xs accent bold" onclick="S.editAddr='${b.id}';render()">Edit address</button></div>` : ""}
     </div>
+    ${b.status === "completed" && typeof deliveryCustHtml === "function" ? deliveryCustHtml(b) : ""}
     ${b.status === "completed" && rv === null ? `<button class="btn primary block mt16" onclick="push('rate',{id:'${b.id}'})">${icon("star",16,"var(--on-text)")} Rate your shoot</button>` : ""}
     ${rv ? `<div class="card mt12"><div class="sec-title">Your review</div><div class="rating">${"★".repeat(rv.stars)}</div>${rv.body ? `<div class="sm muted mt6">${esc(rv.body)}</div>` : ""}</div>` : ""}
     <div class="row gap8 mt16">${["paid","refunded","partially_refunded","refund_due","refund_pending"].includes(b.payment_status) ? `<button class="btn grow" onclick="push('receipt',{id:'${b.id}'})">${icon("doc",15)} Receipt</button>` : ""}
@@ -2868,6 +2873,7 @@ function vProfile(){
       <button class="li" onclick="push('editName')">${icon("user",18,"var(--muted)")}<div class="grow"><div class="sm bold">Name</div><div class="xs muted2">${esc(me.name)}</div></div>${icon("chevron",16,"var(--muted-2)")}</button>
       <button class="li" onclick="push('editLoc')">${icon("pin",18,"var(--muted)")}<div class="grow"><div class="sm bold">Location</div><div class="xs muted2">${esc([me.city, me.state, me.pincode].filter(Boolean).join(", ") || "Not set")}</div></div>${icon("chevron",16,"var(--muted-2)")}</button>
       <button class="li" onclick="push('blockedPeople')">${icon("shield",18,"var(--muted)")}<div class="grow"><div class="sm bold">Blocked people</div><div class="xs muted2">${(S.ublocks || []).length ? S.ublocks.length + " blocked" : "No one blocked"}</div></div>${icon("chevron",16,"var(--muted-2)")}</button>
+      ${typeof privacyAccountItems === "function" ? privacyAccountItems() : ""}
       <a class="li" href="mailto:${SUPPORT_EMAIL}">${icon("mail",18,"var(--muted)")}<div class="grow"><div class="sm bold">Help and support</div><div class="xs muted2">${SUPPORT_EMAIL}</div></div>${icon("chevron",16,"var(--muted-2)")}</a>
     </div>
     ${appearanceCard()}
@@ -3229,6 +3235,7 @@ function vJob(p){
     </div>
     ${nx ? hint("job", "Tap the big button as you go: <b>On my way</b> → <b>Arrived</b> → <b>Start the shoot</b> → <b>Mark as complete</b>. The customer sees every step.") : ""}
     ${nx ? `<button class="btn primary block mt16" ${S.loading.step?"disabled":""} onclick="jobStep('${b.id}','${nx.to}')">${icon(nx.ic,16,"var(--on-text)")} ${nx.label}</button>` : ""}
+    ${b.status === "completed" && typeof deliveryPgHtml === "function" ? deliveryPgHtml(b) : ""}
     ${b.status === "completed" ? `<div class="note mt16">${icon("check",18,"var(--green)")}<div>${b.payment_status === "not_required"
         ? "Shoot complete. Collect " + inr(b.price) + " from " + esc(firstName(b.customer_name)) + " if you haven't already."
         : b.payout_status === "paid" ? "Shoot complete. " + inr(b.photographer_amount) + " has been sent to you."
@@ -4162,7 +4169,8 @@ function vKyc(){
         <input id="kLast4" class="input" maxlength="4" autocapitalize="characters" value="${esc(d.last4 || "")}" oninput="S.kycDraft.last4=this.value.toUpperCase()"></div>
       <div class="sec-title mt20">3. Face photo</div>
       ${shot("face", "Your face", "face")}
-      <button class="btn primary block mt20" ${S.loading.kyc || !(d.front && d.face && (!needBack || d.back)) ? "disabled" : ""} onclick="submitKyc()">${S.loading.kyc ? "Uploading securely…" : "Submit for verification"}</button>
+      ${kycConsentHtml()}
+      <button class="btn primary block mt20" ${S.loading.kyc || !d.agree || !(d.front && d.face && (!needBack || d.back)) ? "disabled" : ""} onclick="submitKyc()">${S.loading.kyc ? "Uploading securely…" : "Submit for verification"}</button>
       <div class="xs muted2 mt8 center">${icon("shield",12,"var(--green)")} Stored privately and used only to verify you.</div>` : ""}
     <div id="formErr">${errHtml(S.formErr)}</div>
   </div>`;
@@ -4171,8 +4179,10 @@ async function submitKyc(){
   const d = S.kycDraft, t = idType(d.type);
   const last4 = (d.last4 || "").trim();
   if(last4 && !/^[A-Z0-9]{4}$/.test(last4)){ S.formErr = "The last 4 characters should be letters or numbers."; render(); return; }
+  if(!d.agree){ S.formErr = "Please tick that you agree to how SnapPro uses your ID."; render(); return; }
   S.loading.kyc = true; S.formErr = null; render();
   try{
+    { const c = await sb.rpc("record_consent", { p_purpose: "kyc", p_granted: true, p_source: "id_check" }); if(c.error) throw c.error; }
     const stamp = Date.now(), up = async (key) => {
       if(!d[key]) return null;
       const path = S.me.id + "/" + d.type + "-" + key + "-" + stamp + ".jpg";
@@ -6431,6 +6441,111 @@ function closeStorageNag(){ const n = document.getElementById("stgNag"); if(n) n
   window.addEventListener("unhandledrejection", e => { const r = e.reason; report(r && r.message ? r.message : String(r), r && r.stack); });
 })();
 
+/* ===================== PRIVACY IN THE APP (DPDP Act 2023) =====================
+   • Sign-up: "I'm 18+ and agree to the Terms and Privacy Policy" (required) + offers by email (optional).
+   • People who joined before: a one-time privacy notice to agree to.
+   • Account: download my data, offers by email on/off.
+   • Photographers: mark photos delivered (their payout waits for it); customers see when photos are due. */
+
+function consentBoxesHtml(){
+  const a = S.auth;
+  return `<label class="consent-row" style="display:flex;gap:10px;align-items:flex-start;margin-top:14px;font-size:14px;line-height:1.45">
+      <input type="checkbox" id="agreeChk" ${a.agree ? "checked" : ""} onchange="S.auth.agree=this.checked;S.auth.err=null" style="width:20px;height:20px;flex:none;margin-top:1px">
+      <span>I'm 18 or older and I agree to the <a href="/terms.html" target="_blank" rel="noopener">Terms</a> and <a href="/privacy.html" target="_blank" rel="noopener">Privacy Policy</a>.</span></label>
+    <label class="consent-row" style="display:flex;gap:10px;align-items:flex-start;margin-top:10px;font-size:14px;line-height:1.45">
+      <input type="checkbox" id="mktChk" ${a.mkt ? "checked" : ""} onchange="S.auth.mkt=this.checked" style="width:20px;height:20px;flex:none;margin-top:1px">
+      <span class="muted">Email me offers and tips (optional — you can turn this off any time)</span></label>`;
+}
+function needAgree(){
+  if(S.auth && S.auth.agree) { try{ localStorage.setItem("snappro.consent", JSON.stringify({ agree: 1, mkt: !!S.auth.mkt, at: Date.now() })); }catch(e){} return false; }
+  S.auth.err = "Please tick that you're 18 or older and agree to the Terms and Privacy Policy."; render(); return true;
+}
+async function syncConsent(){
+  try{
+    let pend = null; try{ pend = JSON.parse(localStorage.getItem("snappro.consent") || "null"); }catch(e){}
+    const src = (typeof PLAY_APP !== "undefined" && PLAY_APP) ? "android" : "web";
+    if(pend && pend.agree){
+      const r = await sb.rpc("record_consent", { p_purpose: "account", p_granted: true, p_adult: true, p_source: src });
+      if(!r.error && pend.mkt) await sb.rpc("record_consent", { p_purpose: "marketing", p_granted: true, p_source: src });
+      if(!r.error) try{ localStorage.removeItem("snappro.consent"); }catch(e){}
+    }
+    const { data } = await sb.rpc("my_consents");
+    S.consents = data || null;
+    S.privacyNotice = !!(data && data.needs_notice);
+    if(S.privacyNotice) render();
+  }catch(e){}
+}
+function privacyNoticeHtml(){
+  const a = S.pn || {};
+  return `<div class="sheet-bg" style="z-index:90"><div class="sheet" role="dialog" aria-label="Privacy notice" style="max-height:88vh;overflow:auto">
+    <div class="h2">How SnapPro uses your data</div>
+    <div class="sm mt8" style="line-height:1.55">We've updated our Privacy Policy for India's data protection law (DPDP Act). In short:
+      <ul style="padding-left:18px;margin:10px 0">
+        <li>We use your name, mobile number, email, city and bookings only to run SnapPro — matching you with photographers, payments, chat and support.</li>
+        <li>Photographers' ID and face photos are used only to verify them and are deleted 30 days after the check.</li>
+        <li>We never sell your data. Payments go through Razorpay; we never see your card or UPI PIN.</li>
+        <li>You can download your data, correct it, or delete your account any time from Account.</li>
+      </ul>Read the full <a href="/privacy.html" target="_blank" rel="noopener">Privacy Policy</a>. Questions: <a href="mailto:${SUPPORT_EMAIL}">${SUPPORT_EMAIL}</a></div>
+    <label style="display:flex;gap:10px;align-items:flex-start;margin-top:12px;font-size:14px"><input type="checkbox" ${a.adult ? "checked" : ""} onchange="S.pn=Object.assign(S.pn||{},{adult:this.checked})" style="width:20px;height:20px;flex:none"> I'm 18 or older and I agree to the Privacy Policy and Terms.</label>
+    <label style="display:flex;gap:10px;align-items:flex-start;margin-top:10px;font-size:14px"><input type="checkbox" ${a.mkt ? "checked" : ""} onchange="S.pn=Object.assign(S.pn||{},{mkt:this.checked})" style="width:20px;height:20px;flex:none"> <span class="muted">Email me offers and tips (optional)</span></label>
+    ${a.err ? `<div class="err mt8">${esc(a.err)}</div>` : ""}
+    <button class="btn primary block mt16" onclick="acceptPrivacy()">Continue</button>
+    <div class="center mt8"><button class="linkish xs muted2" onclick="S.privacyNotice=false;S.stack=[];push('deleteAccount')">I don't agree — delete my account</button></div>
+  </div></div>`;
+}
+async function acceptPrivacy(){
+  const a = S.pn || {};
+  if(!a.adult){ S.pn = Object.assign({}, a, { err: "Please tick the box to continue. SnapPro is only for people aged 18 or over." }); render(); return; }
+  const { error } = await sb.rpc("record_consent", { p_purpose: "account", p_granted: true, p_adult: true, p_source: "notice" });
+  if(error){ S.pn = Object.assign({}, a, { err: error.message }); render(); return; }
+  if(a.mkt) await sb.rpc("record_consent", { p_purpose: "marketing", p_granted: true, p_source: "notice" });
+  S.privacyNotice = false; S.pn = null; syncConsent(); render();
+}
+async function setMarketing(on){
+  const { data, error } = await sb.rpc("record_consent", { p_purpose: "marketing", p_granted: !!on, p_source: "settings" });
+  if(error){ toast("Couldn't save", error.message, "bell"); return; }
+  S.consents = data; toast(on ? "You'll get offers by email" : "No more offer emails", "Booking and account emails still come.", "check"); render();
+}
+async function downloadMyData(){
+  const { data, error } = await sb.rpc("my_data_export");
+  if(error){ toast("Couldn't download", error.message, "bell"); return; }
+  const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
+  a.download = "my-snappro-data.json"; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+  toast("Downloaded", "my-snappro-data.json has everything we store about you.", "check");
+}
+function privacyAccountItems(){
+  const mk = !!(S.consents && S.consents.marketing);
+  return `<button class="li" onclick="downloadMyData()">${icon("shield",18,"var(--muted)")}<div class="grow"><div class="sm bold">Download my data</div><div class="xs muted2">Everything SnapPro stores about you, in one file</div></div></button>
+    <label class="li" style="cursor:pointer">${icon("mail",18,"var(--muted)")}<div class="grow"><div class="sm bold">Offers by email</div><div class="xs muted2">${mk ? "On — tap to turn off" : "Off — booking emails still come"}</div></div>
+      <input type="checkbox" ${mk ? "checked" : ""} onchange="setMarketing(this.checked)" style="width:20px;height:20px"></label>`;
+}
+
+/* ---------- photo delivery ---------- */
+async function markDelivered(id){
+  if(!confirm("Have you sent all the photos to the customer? We'll tell them they're ready and release your payout.")) return;
+  const { error } = await sb.rpc("mark_delivered", { p_booking: id, p_note: null });
+  if(error){ toast("Couldn't save", error.message, "bell"); return; }
+  toast("Photos delivered", "The customer has been told. Your payout is no longer on hold.", "check");
+  if(typeof refresh === "function") refresh(true).then(() => render()); else render();
+}
+function deliveryPgHtml(b){
+  if(b.delivered_at) return `<div class="note mt16">${icon("check",18,"var(--green)")}<div>Photos delivered on ${esc(new Date(b.delivered_at).toLocaleDateString("en-IN", { day: "numeric", month: "short" }))}.</div></div>`;
+  const due = b.delivery_due_at ? new Date(b.delivery_due_at) : null, late = due && due < new Date();
+  return `<div class="note mt16" ${late ? 'style="border-color:var(--red)"' : ""}>${icon("cam",18,late ? "var(--red)" : "var(--muted)")}<div><b>${late ? "Photos are overdue" : "Send the photos"}</b>${due ? " — due " + esc(due.toLocaleDateString("en-IN", { day: "numeric", month: "short" })) : ""}. Your payout for this shoot is released when you mark them delivered.</div></div>
+    <button class="btn primary block mt8" onclick="markDelivered('${b.id}')">${icon("check",16,"var(--on-text)")} I've delivered the photos</button>`;
+}
+function deliveryCustHtml(b){
+  if(b.delivered_at) return `<div class="note mt16">${icon("check",18,"var(--green)")}<div>Your photos were delivered on ${esc(new Date(b.delivered_at).toLocaleDateString("en-IN", { day: "numeric", month: "short" }))}. Didn't get them? <a href="mailto:${SUPPORT_EMAIL}">Tell us</a>.</div></div>`;
+  return b.delivery_due_at ? `<div class="note mt16">${icon("clock",18,"var(--muted)")}<div>Your photographer should deliver the photos by <b>${esc(new Date(b.delivery_due_at).toLocaleDateString("en-IN", { day: "numeric", month: "short" }))}</b>. Not received by then? <a href="mailto:${SUPPORT_EMAIL}">Tell us</a> — we hold their payment until you have them.</div></div>` : "";
+}
+
+/* ---------- ID check consent ---------- */
+function kycConsentHtml(){
+  const d = S.kycDraft || {};
+  return `<div class="note mt16" style="display:block;font-size:13px;line-height:1.5"><b>How we use your ID:</b> only to confirm you are who you say you are. Only SnapPro's verification team can see it, every view is recorded, and the photos are deleted 30 days after the check — we keep just the result and the last 4 characters. <b>Aadhaar:</b> please upload a <i>masked</i> Aadhaar (first 8 digits hidden — download it from the UIDAI website), or use PAN, driving licence or passport instead.</div>
+    <label style="display:flex;gap:10px;align-items:flex-start;margin-top:10px;font-size:14px"><input type="checkbox" ${d.agree ? "checked" : ""} onchange="S.kycDraft.agree=this.checked;render()" style="width:20px;height:20px;flex:none"> I agree to SnapPro using my ID and face photo only to verify my identity.</label>`;
+}
+
 /* ============================================================
    NAVIGATION
    ============================================================ */
@@ -6510,6 +6625,7 @@ function render(){
     const t = tabsFor().find(x => x[0] === S.tab) || tabsFor()[0];
     S.tab = t[0]; html = t[3](); showTabs = true;
   }
+  if(S.me && S.privacyNotice && !/^setup/.test(S.auth.step || "") && typeof privacyNoticeHtml === "function") html += privacyNoticeHtml();
   screen.innerHTML = html;
   screen.className = (showTabs ? "" : "no-tabs ") + mode;
   if(tabs) tabs.innerHTML = showTabs ? tabbarHtml() : "";

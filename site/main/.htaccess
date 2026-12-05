@@ -1,0 +1,33 @@
+# SnapPro — security settings for the web server (Hostinger). Safe defaults that don't change how pages look.
+
+# no folder listings
+Options -Indexes
+
+# hidden files (.git, .env, …) are never served — except /.well-known (Android app link check)
+RedirectMatch 404 /\.(?!well-known)
+
+# source and config files are never served even if one is uploaded by mistake
+<FilesMatch "\.(md|sql|py|sh|ts|log|bak|env|ini|yml|yaml|lock|zip|tar|gz|psd)$">
+  Require all denied
+</FilesMatch>
+
+<IfModule mod_headers.c>
+  # always HTTPS (browsers remember this for a year)
+  Header always set Strict-Transport-Security "max-age=31536000; includeSubDomains"
+  # browsers must not guess file types
+  Header always set X-Content-Type-Options "nosniff"
+  # other sites only learn "snappro.in", never the full page address
+  Header always set Referrer-Policy "strict-origin-when-cross-origin"
+  # no other website may put SnapPro inside a frame (stops click-jacking)
+  Header always set X-Frame-Options "SAMEORIGIN"
+  Header always set Content-Security-Policy "frame-ancestors 'self'; base-uri 'self'; object-src 'none'; upgrade-insecure-requests"
+  # the admin is never cached or shown in search
+  <FilesMatch "^admin\.html$">
+    Header always set Cache-Control "no-store, max-age=0"
+    Header always set X-Robots-Tag "noindex, nofollow"
+  </FilesMatch>
+  <FilesMatch "^app-return\.html$">
+    Header always set Cache-Control "no-store, max-age=0"
+    Header always set X-Robots-Tag "noindex, nofollow"
+  </FilesMatch>
+</IfModule>

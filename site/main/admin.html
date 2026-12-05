@@ -489,6 +489,7 @@ async function loadMe(){
   if(!u || !u.user){ S.busy=false; S.view="login"; render(); return; }
 
   try{ await sb.rpc('claim_staff_invite'); }catch(e){}
+  if(!(await mfaGate())){ S.busy = false; return; }
 
   const { data: row, error } = await sb.from('staff')
     .select('id,email,name,role,status').eq('id', u.user.id).maybeSingle();
@@ -591,7 +592,7 @@ async function loadData(){
   const [bk, rq, pg, st, inv, ready, est] = await Promise.all([
     sb.from('bookings').select('id,request_id,customer_id,photographer_id,customer_name,photographer_name,category,start_at,city,pincode,price,photographer_amount,status,payment_status,balance_status,created_at').order('created_at',{ascending:false}).limit(1000),
     sb.from('requests').select('id,customer_id,customer_name,category,city,pincode,budget,status,start_at,created_at').order('created_at',{ascending:false}).limit(1000),
-    sb.from('photographers').select('id,display_name,photo_url,city,state,pincode,bio,categories,years_exp,services,gear,travel,travel_km,services_confirmed_at,gear_photo,gear_verified_at,reminded_at,rating,review_count,jobs_done,is_online,is_verified,portfolio,created_at,approval_status,review_note,submitted_at,approved_at,commission_pct,featured_until').order('created_at',{ascending:false}).limit(500),
+    sb.from('photographers').select('id,display_name,photo_url,city,state,pincode,bio,categories,years_exp,services,gear,travel,travel_km,services_confirmed_at,gear_photo,gear_verified_at,rating,review_count,jobs_done,is_online,is_verified,portfolio,created_at,approval_status,review_note,submitted_at,approved_at,featured_until').order('created_at',{ascending:false}).limit(500),
     sb.from('staff').select('id,email,name,role,status,created_at').order('created_at'),
     isSuper ? sb.from('staff_invites').select('id,email,role,created_at,accepted_at,email_request,email_sent_at').order('created_at',{ascending:false}) : null,
     isSuper ? sb.rpc('invite_email_ready') : null,
@@ -601,7 +602,7 @@ async function loadData(){
 
   S.bookings = bk.data || [];
   S.requests = rq.data || [];
-  S.photographers = pg.data || [];
+  S.photographers = pg.data || []; mergePgPrivate();
   S.staff = st.data || [];
   S.invites = (inv && inv.data) || [];
   S.emailReady = ready && !ready.error ? ready.data : null;
@@ -1669,6 +1670,8 @@ async function loadKycAll(){
 function kycBox(p, canDecide){
   const k = (S.kycAll || {})[p.id];
   if(!S.kycAll) return `<div class="xs muted2 mt12">Loading ID check…</div>`;
+  if(k && k.files_deleted_at) return `<div class="kycbox mt12 none"><b>ID check:</b> ${esc(k.status)} · ID photos deleted ${fmt(k.files_deleted_at)} as planned — only the result is kept (${esc(k.id_type || "")}${k.id_last4 ? ", last 4 " + esc(k.id_last4) : ""}).</div>`;
+  if(k && (k.front_path || k.selfie_path) && !(S.kycAsked || {})[p.id] && can("id_docs")) setTimeout(() => loadKycImgs(p.id));
   if(!k || k.status === "not_submitted") return `<div class="kycbox mt12 none"><b>ID check:</b> not submitted yet. They'll see a "Verify your identity" step in the app.</div>`;
   const img = (path, label) => path ? `<a class="kimg" href="${esc((S.kycUrls || {})[path] || "#")}" target="_blank" rel="noopener">${(S.kycUrls || {})[path] ? `<img src="${esc(S.kycUrls[path])}" alt="${label}">` : `<span>loading…</span>`}<i>${label}</i></a>` : "";
   const chip = { submitted: '<span class="chip amber">Waiting for check</span>', verified: '<span class="chip green">ID verified</span>', rejected: '<span class="chip red">Asked to re-do</span>' }[k.status] || "";
@@ -2038,7 +2041,7 @@ function vBooking(){
   const d = x.data, b = d && d.booking, money = can("money");
   const kv = (k, v) => v == null || v === "" ? "" : `<div class="kvr"><span class="muted2">${k}</span><span>${v}</span></div>`;
   return `<div class="sheet-bg top" onclick="if(event.target===this){S.bk=null;render()}"><div class="sheet narrow" role="dialog" aria-label="Booking">
-    <div class="between"><div class="h2">Booking ${payRef(x.id)}</div><button class="btn sm" onclick="S.bk=null;render()">${S.drill ? "Back" : "Close"}</button></div>
+    <div class="between"><div class="h2">Booking ${payRef(x.id)}</div><div class="row">${can("support") && b ? `<button class="btn sm" onclick='newCase({booking_id:"${x.id}",user_id:"${b.customer_id || ""}",user_name:${esc(JSON.stringify(b.customer_name || ""))},subject:""})'>New support case</button>` : ""}<button class="btn sm" onclick="S.bk=null;render()">${S.drill ? "Back" : "Close"}</button></div></div>
     ${x.err ? `<div class="warn mt12">${esc(x.err)}</div>` : !d ? `<div class="empty">Loading…</div>` : `
     <div class="grid2 mt12">
       <div class="card"><div class="sec">Shoot</div>
@@ -3153,10 +3156,12 @@ function navGroups(){
     { t: "Safety", items: [
       c("safety") && ["trust", "shield", "Trust & support", "Reports, blocks, suspensions", reports],
       c("safety") && ["quality", "filter", "Data quality", "Duplicate, fake or unfinished accounts"],
+      c("privacy") && ["privacy", "shield", "Privacy & security", "Consents, ID photos, 2-step login, incidents"],
       c("activity") && ["activity", "list", "Staff activity", "Who on the team did what"],
       c("team") && ["team", "team", "Team", "Invite staff and set their access"] ] },
     { t: "People", items: [
       c("people") && ["users", "users", "Everyone", "All customers and photographers"],
+      c("support") && ["support", "help", "Support cases", "Problems customers and photographers raised", S.todo ? S.todo.support_open || 0 : 0],
       c("photographers") && ["pros", "cam", "Photographers", "Approve new ones, check IDs", waiting],
       c("cities") && ["cities", "pin", "Cities", "Customers & photographers city by city, call list", S.fuDue || 0],
       c("photographers") && ["scorecard", "star", "Photographer scorecard", "Who quotes, wins, cancels — who to call"],
@@ -3164,6 +3169,7 @@ function navGroups(){
       c("insights") && ["leads", "funnel", "Leads", "Where new people come from"],
       c("insights") && ["referrals", "gift", "Invites & referrals", "Friends inviting friends"] ] },
     { t: "Shoots", items: [
+      c("shoots") && ["today", "cal", "Today", "Today's shoots, who's late, photos due", S.todo ? (S.todo.late_today || 0) + (S.todo.deliveries_overdue || 0) : 0],
       c("shoots") && ["requests", "bolt", "Shoot requests", "What customers have asked for"],
       c("cities") && ["match", "target", "Match photographers", "Who's near each open request — call them", (S.matchList && S.matchList.scope === "open" && S.matchList.rows || []).filter(r => !r.quotes).length],
       c("shoots") && ["bookings", "cal", "Bookings", "Every booked shoot"],
@@ -3246,12 +3252,15 @@ function tabContent(){
   const V = { users: vUsers, bookings: vBookings, payments: vPayments, payouts: vPayouts, requests: vRequests, pros: vPros, offers: vOffers, activity: vActivity, team: vTeam,
               leads: vLeads, marketing: vMarketing, finance: vFinance, ops: vOps, customers: vCustomers, referrals: vReferrals, trust: vTrust, timeline: vTimeline,
               cities: vCities, health: vHealth, system: vSystem, compliance: vCompliance,
-              access: vAccess, match: vMatch, departments: vDepartments, usage: vUsage, segments: vSegments, map: vMap, adspend: vAdspend, retention: vRetention, scorecard: vScorecard, quality: vQuality, financepack: vFinancePack };
+              access: vAccess, match: vMatch, today: vToday, support: vSupport, privacy: vPrivacy, departments: vDepartments, usage: vUsage, segments: vSegments, map: vMap, adspend: vAdspend, retention: vRetention, scorecard: vScorecard, quality: vQuality, financepack: vFinancePack };
   if(S.tab !== "overview" && !navItem(S.tab)) return vNoAccess();
   return V[S.tab] ? V[S.tab]() : vAttention() + (can("company") ? vOverview() : vStaffHome());
 }
 /* one line about every page, and a tip */
 const PAGE_HELP = {
+  today: ["Every shoot today, who is running late, and photos that are due or overdue.", "Call the photographer or customer straight from here. Payouts wait until photos are marked delivered."],
+  support: ["Every problem a customer or photographer raised, with what the team did.", "Create a case from a person's page or a booking. Privacy requests must be answered within 30 days."],
+  privacy: ["Privacy & security: consents, ID photos, who looked at them, 2-step login and data breaches.", "ID photos are deleted 30 days after the check. Every view of an ID is recorded."],
   match: ["Every open request with the photographers near it — who fits, who can quote now, who's free. Call them and ask them to send a price.", "Change the distance at the top (25 km to all India). Click a request to see its photographers."],
   access: ["Only you (the owner) see this page. Choose exactly what each staff role can see and do.", "Tick to allow, untick to take away. It's saved straight away and checked by the database too."],
   overview: ["Today at a glance. Anything that needs a decision is at the top.", "Click any number to see the people, bookings or payments behind it."],
@@ -3283,6 +3292,7 @@ function vAttention(){
   const waiting = (S.photographers || []).filter(p => p.approval_status === "pending").length;
   if(S.fuDue === undefined && typeof loadFollowUps === "function") setTimeout(loadFollowUps);
   const items = [
+    ...opsAlertItems(k),
     [waiting || k.photographers_pending, "Photographers waiting for approval", "Check their profile and photos, then approve", "goPage('pros')", "cam"],
     [T && T.kyc && T.kyc.submitted, "ID checks to review", "Government ID + face photo sent in", "goPage('pros')", "shield"],
     [T && T.reports_open, "Reports from users", "Someone reported a person or a chat", "goPage('trust')", "alert"],
@@ -4110,7 +4120,7 @@ function gearDocHtml(p){
 }
 async function loadGearUrl(path){
   S.gearUrls = S.gearUrls || {}; if(S.gearUrls[path] === null) return; S.gearUrls[path] = null;
-  try{ const r = await sb.storage.from("kyc").createSignedUrls([path], 3600); const x = (r.data || [])[0]; if(x && x.signedUrl) S.gearUrls[path] = x.signedUrl; }catch(e){}
+  try{ const r = await sb.storage.from("kyc").createSignedUrls([path], 300); const x = (r.data || [])[0]; if(x && x.signedUrl) S.gearUrls[path] = x.signedUrl; }catch(e){}
   render();
 }
 async function setGearCheck(id, ok){
@@ -4984,7 +4994,8 @@ function personTopHtml(D){
   const contact = m ? `<div class="row" style="flex-wrap:wrap;gap:6px">
       ${phone ? `<a class="btn sm" href="tel:+${esc(phone)}">Call ${esc(p.phone)}</a><a class="btn sm" href="https://wa.me/${esc(phone)}" target="_blank" rel="noopener">WhatsApp</a>` : `<span class="chip amber">No mobile number</span>`}
       ${p.email ? `<a class="btn sm" href="mailto:${esc(p.email)}">Email</a>` : ""}
-      ${typeof openNote === "function" ? `<button class="btn sm" onclick="openNote('${p.id}',${esc(JSON.stringify(p.name || ""))})">Add call note</button>` : ""}</div>` : "";
+      ${typeof openNote === "function" ? `<button class="btn sm" onclick="openNote('${p.id}',${esc(JSON.stringify(p.name || ""))})">Add call note</button>` : ""}
+      ${can("support") ? `<button class="btn sm" onclick='newCase({user_id:"${p.id}",user_name:${esc(JSON.stringify(p.name || ""))}})'>New support case</button>` : ""}</div>` : "";
   let check = "";
   if(M === null || (M === undefined && (p.role === "photographer" || m))) check = `<div class="xs muted2">Checking their profile…</div>`;
   else if(M && M.err) check = "";
@@ -5066,6 +5077,8 @@ const ACCESS = [
     d: "Opens Trust & support and Data quality: reports between customers and photographers, blocks, suspensions, account-deletion requests, duplicate or fake accounts. They can act on reports (warn, dismiss, close)." },
   { g: "Safety", k: "activity", t: "Staff activity log",
     d: "Opens Staff activity: every action each team member took — who approved, refunded, edited, emailed or changed what, and when." },
+  { g: "Safety", k: "privacy", t: "Privacy & security",
+    d: "Opens Privacy & security: who agreed to the privacy notice, ID photos kept and deleted, who looked at which ID, the data-breach log and steps. Owners also switch on 2-step login for all staff here." },
   { g: "Safety", k: "accounts", t: "Suspend, block or delete accounts",
     d: "Suspend, block or restore any customer or photographer, and delete an account when someone asks (their personal details are erased; this can't be undone)." },
   { g: "Safety", k: "chats", t: "Read chats",
@@ -5088,6 +5101,8 @@ const ACCESS = [
     d: "Approve or turn down new photographers (they're emailed), mark an ID check as genuine or ask them to re-do it, mark gear as checked, and switch the Verified badge on or off." },
   { g: "Shoots", k: "shoots", t: "Shoots and bookings",
     d: "Opens Shoot requests, Bookings and the Live timeline: what customers asked for, every booking with its quotes, status and review. Prices only show if “See money” is also ticked." },
+  { g: "Shoots", k: "support", t: "Support cases",
+    d: "Opens Support cases: every problem a customer or photographer raised, notes on what the team did, open / waiting / solved. Create cases from a person's page or a booking." },
   { g: "Money", k: "money", t: "See money",
     d: "Opens Payments & refunds and Photographer payouts, and shows prices everywhere: what customers paid, what photographers get, advances and balances, UPI IDs for payouts and refunds." },
   { g: "Money", k: "money_actions", t: "Refunds & payouts",
@@ -5097,7 +5112,7 @@ const ACCESS = [
   { g: "Grow", k: "grow", t: "Growth & mass messages",
     d: "Opens Marketing, Ad spend & results, Segments & messages (send app notifications and emails to many people at once), the Map of India and Retention." }
 ];
-const ACCESS_DEFAULTS = { super_admin: ACCESS.map(a => a.k), admin: ["people","edit_people","remind","photographers","id_docs","approve","shoots","cities","chats","money","money_actions"], manager: ["photographers","shoots","cities"] };
+const ACCESS_DEFAULTS = { super_admin: ACCESS.map(a => a.k), admin: ["people","edit_people","remind","photographers","id_docs","approve","shoots","cities","chats","money","money_actions","support"], manager: ["photographers","shoots","cities","support"] };
 const ROLE_NAMES = { super_admin: "Super admin", admin: "Admin", manager: "Manager" };
 
 const amOwner = () => !!(S.access && S.access.owner);
@@ -5312,8 +5327,230 @@ function vMatch(){
           <span class="chip ${r.ready ? "green" : ""}">${num(r.ready)} ready</span>
           <span class="btn sm">${open ? "Hide" : "Show photographers"}</span></div></div>
       ${open ? (!R || R.busy ? `<div class="xs muted2 mt12">Finding photographers…</div>` : R.err ? `<div class="warn mt12">${esc(R.err)}</div>`
-        : (R.request && !R.request.city_known ? `<div class="xs muted2 mt12">We don't have map coordinates for “${esc(R.request.city || "")}”, so this shows photographers in the same city or state.</div>` : "") + matchRowsHtml(R)) : ""}
+        : (scope === "open" && can("cities") ? `<div class="row mt12" style="gap:8px;flex-wrap:wrap"><button class="btn sm primary" onclick="notifyNearby('${r.id}')">Tell nearby photographers (app + email)</button><span class="xs muted2">Only those who fit, are free and haven't quoted. Nobody is told twice about the same request.</span></div>` : "")
+        + (R.request && !R.request.city_known ? `<div class="xs muted2 mt12">We don't have map coordinates for “${esc(R.request.city || "")}”, so this shows photographers in the same city or state.</div>` : "") + matchRowsHtml(R)) : ""}
     </div>`; }).join("")}</div>`;
+}
+
+/* ===================== TODAY · SUPPORT · PRIVACY & SECURITY · 2-STEP LOGIN =====================
+   Today's shoots (who's late) and photo deliveries; support cases; the privacy page (consents, ID photos
+   deleted after 30 days, who looked at IDs, incidents, 2-step login, morning summary); telling nearby
+   photographers about a request nobody has quoted on. */
+
+const telBtn = (ph, label) => ph ? `<a class="btn sm" href="tel:+${esc(String(ph).replace(/\D/g, "").replace(/^(\d{10})$/, "91$1"))}">${label || "Call"}</a>` : "";
+const LATE_TXT = { not_on_the_way: "Not on the way yet", not_arrived: "Not arrived", not_finished: "Running over" };
+
+/* ---------- Today ---------- */
+async function loadToday(){
+  const { data, error } = await sb.rpc("admin_today");
+  S.today = error ? { err: error.message } : data; render();
+}
+async function staffDelivered(id){
+  if(!confirm("Mark the photos as delivered for this booking? This releases the photographer's payout.")) return;
+  const { error } = await sb.rpc("mark_delivered", { p_booking: id, p_note: "Marked by SnapPro staff" });
+  if(error){ S.err = error.message; render(); return; }
+  S.note = "Marked as delivered — the payout hold is released."; loadToday(); S.todo = null;
+}
+function vToday(){
+  if(S.today === undefined){ S.today = null; loadToday(); }
+  const D = S.today; if(!D) return `<div class="empty">Loading…</div>`; if(D.err) return `<div class="warn">${esc(D.err)}</div>`;
+  const late = (D.shoots || []).filter(s => s.late), rest = (D.shoots || []).filter(s => !s.late), moneyAct = can("money_actions");
+  const row = s => `<tr class="rowlink" onclick="if(!event.target.closest('a,button'))openBooking('${s.id}')">
+      <td><b>${when(s.start_at)}</b><div class="xs muted2">${num(s.hours)} h · ${esc(CAT_NAMES[s.category] || s.category || "")} · ${esc(s.city || "")}</div></td>
+      <td>${statusChip(s.status === "pending_payment" ? "awaiting payment" : s.status)}${s.late ? `<div class="mt8"><span class="chip red">${LATE_TXT[s.late]}</span></div>` : ""}</td>
+      <td>${userLink(s.photographer_id, s.photographer_name)}<div class="mt8">${telBtn(s.photographer_phone, "Call photographer")}</div></td>
+      <td>${userLink(s.customer_id, s.customer_name)}<div class="mt8">${telBtn(s.customer_phone, "Call customer")}</div></td></tr>`;
+  const tbl = (rows, empty) => rows.length ? `<div class="tblwrap mt8"><table><thead><tr><th>Shoot</th><th>Status</th><th>Photographer</th><th>Customer</th></tr></thead><tbody>${rows.map(row).join("")}</tbody></table></div>` : `<div class="xs muted2 mt8">${empty}</div>`;
+  return `<div class="row" style="justify-content:flex-end"><button class="btn sm" onclick="loadToday()">Refresh</button></div>
+    <div class="card ${late.length ? "" : ""}"><div class="sec">Needs a call now (${late.length})</div>
+      <div class="xs muted2">Photographer not on the way 30 min before start, not arrived 15 min after start, or shooting an hour past the planned end.</div>${tbl(late, "Nobody is running late.")}</div>
+    <div class="card mt12"><div class="sec">Today's shoots (${rest.length})</div>${tbl(rest, "No other shoots today.")}</div>
+    <div class="card mt12"><div class="sec">Photos due or overdue (${(D.deliveries || []).length})</div>
+      <div class="xs muted2">Completed shoots where the photographer hasn't marked the photos delivered. Their payout waits until they do.</div>
+      ${(D.deliveries || []).length ? `<div class="tblwrap mt8"><table><thead><tr><th>Shoot</th><th>Photographer</th><th>Customer</th><th>Due</th><th></th></tr></thead><tbody>${D.deliveries.map(x => `<tr>
+        <td>${bkLink(x.id)}<div class="xs muted2">${esc(CAT_NAMES[x.category] || x.category || "")} · ${when(x.start_at)}</div></td>
+        <td>${userLink(x.photographer_id, x.photographer_name)}<div class="mt8">${telBtn(x.photographer_phone)}</div></td><td>${userLink(x.customer_id, x.customer_name)}</td>
+        <td>${Date.parse(x.delivery_due_at) < Date.now() ? `<span class="chip red">Overdue · ${fmt(x.delivery_due_at)}</span>` : `<span class="chip amber">Due ${fmt(x.delivery_due_at)}</span>`}</td>
+        <td style="text-align:right">${moneyAct ? `<button class="btn sm" onclick="staffDelivered('${x.id}')">Mark delivered</button>` : ""}</td></tr>`).join("")}</tbody></table></div>` : `<div class="xs muted2 mt8">Nothing overdue.</div>`}</div>`;
+}
+
+/* ---------- Support cases ---------- */
+const CASE_CATS = [["booking","Booking"],["payment","Payment"],["refund","Refund"],["photographer","About a photographer"],["customer","About a customer"],["privacy","Privacy / my data"],["account","Account"],["other","Other"]];
+async function loadSupport(){
+  const { data, error } = await sb.rpc("admin_support_list", { p_status: S.supF || "open" });
+  S.support = error ? { err: error.message } : { rows: data || [] }; render();
+}
+function newCase(pre){ S.supNew = Object.assign({ subject: "", category: "booking", priority: "normal", channel: "email", note: "" }, pre || {}); S.u360 = null; S.bk = null; goPage("support"); }
+async function saveCase(){
+  const n = S.supNew; if(!n || (n.subject || "").trim().length < 3){ S.err = "Write what the case is about."; render(); return; }
+  const { data, error } = await sb.rpc("admin_support_save", { p: n });
+  if(error){ S.err = error.message; render(); return; }
+  S.supNew = null; S.note = "Case #" + data + " created."; loadSupport(); openCase(data); S.todo = null;
+}
+async function openCase(id){ const { data, error } = await sb.rpc("admin_support_get", { p_id: id }); S.supOpen = error ? { err: error.message } : data; render(); }
+async function caseStatus(id, st){ const c = S.supOpen; const { error } = await sb.rpc("admin_support_save", { p: { id, status: st, category: c.category, subject: c.subject } }); if(error){ S.err = error.message; render(); return; } openCase(id); loadSupport(); S.todo = null; }
+async function caseNote(id){ const t = (el("caseNote") || {}).value || ""; if(!t.trim()) return; const { error } = await sb.rpc("admin_support_note", { p_case: id, p_body: t }); if(error){ S.err = error.message; render(); return; } openCase(id); loadSupport(); }
+function vSupport(){
+  if(!S.support){ S.support = { rows: null }; loadSupport(); }
+  const L = S.support, n = S.supNew, c = S.supOpen;
+  const form = n ? `<div class="card"><div class="sec">New case</div>
+      <input class="input mt8" placeholder="What is it about? e.g. Photos not received for wedding on 12 Dec" value="${esc(n.subject)}" oninput="S.supNew.subject=this.value">
+      <div class="row mt8" style="flex-wrap:wrap;gap:8px">
+        <select class="input" style="width:auto" onchange="S.supNew.category=this.value">${CASE_CATS.map(([k, l]) => `<option value="${k}" ${n.category === k ? "selected" : ""}>${l}</option>`).join("")}</select>
+        <select class="input" style="width:auto" onchange="S.supNew.priority=this.value"><option value="normal">Normal</option><option value="urgent" ${n.priority === "urgent" ? "selected" : ""}>Urgent</option></select>
+        <select class="input" style="width:auto" onchange="S.supNew.channel=this.value">${[["email","Came by email"],["whatsapp","WhatsApp"],["call","Phone call"],["app","In the app"],["other","Other"]].map(([k, l]) => `<option value="${k}" ${n.channel === k ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+      ${n.user_id || n.booking_id ? `<div class="xs muted2 mt8">Linked to ${n.user_id ? userLink(n.user_id, n.user_name || "this person") : ""}${n.booking_id ? " · booking " + bkLink(n.booking_id) : ""}</div>` : ""}
+      ${n.category === "privacy" ? `<div class="xs muted2 mt8">Privacy requests (see / correct / delete my data, complaints) must be answered within 30 days at the latest — the case gets a due date.</div>` : ""}
+      <textarea class="input mt8" rows="3" placeholder="What happened, what you did (optional)" oninput="S.supNew.note=this.value">${esc(n.note || "")}</textarea>
+      <div class="row mt8"><button class="btn sm primary" onclick="saveCase()">Create case</button><button class="btn sm" onclick="S.supNew=null;render()">Cancel</button></div></div>` : "";
+  const detail = c ? (c.err ? `<div class="warn">${esc(c.err)}</div>` : `<div class="card" style="border-color:var(--accent)"><div class="between" style="flex-wrap:wrap;gap:8px">
+      <div><div class="h3" style="margin:0">#${c.id} · ${esc(c.subject)}</div><div class="xs muted2 mt8">${esc((CASE_CATS.find(x => x[0] === c.category) || [, c.category])[1])} · ${esc(c.channel)} · opened ${dt(c.created_at)} by ${esc(c.created_by || "")}${c.user_id ? " · " + userLink(c.user_id, c.user_name || c.user_pid || "person") : ""}${c.booking_id ? " · " + bkLink(c.booking_id) : ""}${c.due_by ? ` · <b>answer by ${fmt(c.due_by)}</b>` : ""}</div></div>
+      <div class="row" style="gap:6px;flex-wrap:wrap">${["open","waiting","solved"].map(s => `<button class="btn sm ${c.status === s ? "primary" : ""}" onclick="caseStatus(${c.id},'${s}')">${{ open: "Open", waiting: "Waiting for them", solved: "Solved" }[s]}</button>`).join("")}<button class="btn sm" onclick="S.supOpen=null;render()">Close</button></div></div>
+      <div class="tl mt12">${(c.notes || []).map(x => `<div class="kv"><span>${dt(x.at)}<div class="xs muted2">${esc(x.staff_email || "")}</div></span><span style="white-space:pre-wrap">${esc(x.body)}</span></div>`).join("") || `<div class="xs muted2">No notes yet.</div>`}</div>
+      <textarea id="caseNote" class="input mt8" rows="2" placeholder="Add a note — what you did, what they said"></textarea><button class="btn sm mt8" onclick="caseNote(${c.id})">Add note</button></div>`) : "";
+  const rows = L.rows;
+  return `<div class="between" style="flex-wrap:wrap;gap:10px"><div class="tabs" style="width:fit-content">${[["open","Open"],["solved","Solved"],["all","All"]].map(([k, l]) => `<button class="tab ${(S.supF || "open") === k ? "on" : ""}" onclick="S.supF='${k}';loadSupport()">${l}</button>`).join("")}</div>
+      ${n ? "" : `<button class="btn sm primary" onclick="newCase()">New case</button>`}</div>
+    <div class="mt12">${form}${detail}</div>
+    ${L.err ? `<div class="warn mt12">${esc(L.err)}</div>` : !rows ? `<div class="empty">Loading…</div>` : !rows.length ? `<div class="card mt12"><div class="empty">No cases here.</div></div>`
+      : `<div class="card tblwrap mt12"><table><thead><tr><th>Case</th><th>Person / booking</th><th>Status</th><th>Updated</th></tr></thead><tbody>${rows.map(r => `<tr class="rowlink" onclick="if(!event.target.closest('a'))openCase(${r.id})">
+        <td><b>#${r.id} ${esc(r.subject)}</b>${r.priority === "urgent" ? ' <span class="chip red">Urgent</span>' : ""}<div class="xs muted2">${esc((CASE_CATS.find(x => x[0] === r.category) || [, r.category])[1])}${r.last_note ? " · " + esc(String(r.last_note).slice(0, 80)) : ""}</div></td>
+        <td>${r.user_id ? userLink(r.user_id, r.user_name || r.user_pid || "person") : "—"}${r.booking_id ? "<div>" + bkLink(r.booking_id) + "</div>" : ""}</td>
+        <td><span class="chip ${r.status === "solved" ? "green" : r.status === "waiting" ? "" : "amber"}">${esc(r.status)}</span>${r.due_by && r.status !== "solved" ? `<div class="xs muted2">answer by ${fmt(r.due_by)}</div>` : ""}</td>
+        <td class="xs muted2">${ago(r.updated_at)}</td></tr>`).join("")}</tbody></table></div>`}`;
+}
+
+/* ---------- Privacy & security ---------- */
+async function loadPrivacy(){ const { data, error } = await sb.rpc("admin_privacy"); S.priv = error ? { err: error.message } : data; render(); }
+async function deleteDueIdPhotos(quiet){
+  const { data, error } = await sb.rpc("admin_kyc_files_due");
+  if(error || !(data || []).length){ if(!quiet){ S.note = error ? "" : "No ID photos are due for deletion."; render(); } return; }
+  const paths = data.flatMap(x => x.paths || []), done = [];
+  try{ const r = await sb.storage.from("kyc").remove(paths); if(r && r.error) throw r.error; done.push(...data.map(x => x.id)); }
+  catch(e){ if(!quiet){ S.err = "Couldn't delete the photos from storage: " + (e.message || e); render(); } return; }
+  const { data: n } = await sb.rpc("admin_kyc_files_deleted", { p_ids: done });
+  if(!quiet) S.note = "Deleted the ID photos of " + (n || 0) + " photographer" + (n === 1 ? "" : "s") + " (their check result is kept).";
+  S.todo = null; if(S.tab === "privacy") loadPrivacy(); else render();
+}
+async function saveIncident(){
+  const w = (el("incWhat") || {}).value || ""; if(w.trim().length < 5){ S.err = "Describe what happened."; render(); return; }
+  const { error } = await sb.rpc("admin_incident_save", { p: { what: w, data_affected: (el("incData") || {}).value || "", people_affected: (el("incPeople") || {}).value || "" } });
+  if(error){ S.err = error.message; render(); return; } S.note = "Incident logged. Follow the steps below."; loadPrivacy();
+}
+async function incStep(id, key){ const { error } = await sb.rpc("admin_incident_save", { p: { id, [key]: true } }); if(error){ S.err = error.message; render(); return; } loadPrivacy(); }
+async function set2fa(on){ const { error } = await sb.rpc("admin_set_2fa_required", { p_on: on }); if(error){ S.err = error.message; render(); return; } S.note = on ? "2-step login is now required for all staff." : "2-step login is no longer required."; loadPrivacy(); }
+async function digestNow(){ const { data, error } = await sb.rpc("admin_digest_now"); S.err = error ? error.message : ""; S.note = error ? "" : data === "sent" ? "Morning summary sent to your email." : "Couldn't send: " + data; render(); }
+function vPrivacy(){
+  if(S.priv === undefined){ S.priv = null; loadPrivacy(); }
+  const P = S.priv; if(!P) return `<div class="empty">Loading…</div>`; if(P.err) return `<div class="warn">${esc(P.err)}</div>`;
+  const pct = P.people ? Math.round(100 * P.agreed_current / P.people) : 0;
+  return `<div class="grid">
+      ${kpi(pct + "%", "Agreed to the current privacy notice", num(P.agreed_current) + " of " + num(P.people) + " people · version " + esc(P.version))}
+      ${kpi(num(P.marketing_yes), "Said yes to offers by email", "Only these people get mass emails")}
+      ${kpi(num(P.kyc_photos_kept), "Photographers' ID photos kept", "Deleted " + P.kyc_days + " days after the check")}
+      ${kpi(num(P.privacy_cases_open), "Open privacy requests", "Answer within 30 days", P.privacy_cases_open ? "hl" : "")}</div>
+    <div class="grid2 mt16">
+      <div class="card"><div class="sec">ID photos</div>
+        <div class="kv"><span>Due for deletion now</span><span><b>${num(P.kyc_photos_due)}</b> ${P.kyc_photos_due && can("id_docs") ? `<button class="btn sm" onclick="deleteDueIdPhotos()">Delete now</button>` : ""}</span></div>
+        <div class="kv"><span>Already deleted</span><span>${num(P.kyc_photos_deleted)}</span></div>
+        ${P.aadhaar_kept ? `<div class="warn mt8">${num(P.aadhaar_kept)} Aadhaar photo${P.aadhaar_kept === 1 ? "" : "s"} stored. Only masked Aadhaar (first 8 digits hidden) is allowed — check them and ask for a masked copy if not.</div>` : ""}
+        <div class="xs muted2 mt8">After a check, SnapPro keeps only the result (ID type, last 4 characters, who checked, when). The photos are deleted automatically ${P.kyc_days} days later whenever someone allowed to see IDs opens the admin. Links to ID photos last 5 minutes and every view is recorded below.</div></div>
+      <div class="card"><div class="sec">2-step login for staff</div>
+        <div class="xs muted2">A code from an authenticator app (Google Authenticator, Microsoft Authenticator…) on top of the password, so a stolen password isn't enough.</div>
+        <div class="row mt12" style="flex-wrap:wrap;gap:8px"><button class="btn sm" onclick="mfaEnroll()">Set up 2-step login for my account</button>
+          ${amOwner() ? (P.mfa_required ? `<span class="chip green">Required for all staff</span><button class="btn sm" onclick="set2fa(false)">Stop requiring it</button>` : `<button class="btn sm primary" onclick="set2fa(true)">Require it for all staff</button>`) : ""}</div>
+        ${amOwner() ? `<div class="sec mt16">Morning summary</div><div class="xs muted2">Every day at 8:00 am you get yesterday's numbers and what needs you.</div><button class="btn sm mt8" onclick="digestNow()">Send it now</button>` : ""}</div></div>
+    <div class="card mt16"><div class="sec">Who looked at ID photos (last 100)</div>
+      ${(P.id_views || []).length ? P.id_views.map(v => `<div class="kv"><span>${dt(v.at)}</span><span>${esc(v.staff_email || "")} → ${userLink(v.photographer_id, v.photographer || "photographer")}</span></div>`).join("") : `<div class="xs muted2">Nobody yet.</div>`}</div>
+    <div class="card mt16"><div class="sec">Data breach or leak</div>
+      <div class="xs muted2" style="line-height:1.6">If personal data may have been seen, changed, lost or leaked: <b>1.</b> stop it (change keys/passwords, remove access). <b>2.</b> Log it here. <b>3.</b> Tell the Data Protection Board straight away, and send the full report within 72 hours. <b>4.</b> Tell every affected person without delay — what happened, what it means for them, what we did, what they should do, and who to contact (snappro.support@gmail.com). <b>5.</b> Keep notes of everything.</div>
+      <div class="row mt12" style="flex-wrap:wrap;gap:8px"><input id="incWhat" class="input grow" placeholder="What happened"><input id="incData" class="input" style="width:220px" placeholder="What data (e.g. emails, phone numbers)"><input id="incPeople" class="input" style="width:140px" type="number" placeholder="People affected"><button class="btn sm danger" onclick="saveIncident()">Log incident</button></div>
+      ${(P.incidents || []).map(i => `<div class="kv mt8"><span>${dt(i.found_at)}<div class="xs muted2">${esc(i.created_by || "")}</div></span><span><b>${esc(i.what)}</b>${i.data_affected ? " · " + esc(i.data_affected) : ""}${i.people_affected ? " · " + num(i.people_affected) + " people" : ""}
+        <div class="row mt8" style="gap:6px;flex-wrap:wrap">${[["board_told","board_told_at","Board told"],["board_report","board_report_at","72-hour report sent"],["people_told","people_told_at","People told"]].map(([k, f, l]) => i[f] ? `<span class="chip green">${l} ${fmt(i[f])}</span>` : `<button class="btn sm" onclick="incStep(${i.id},'${k}')">${l}?</button>`).join("")}</div></span></div>`).join("")}</div>`;
+}
+
+/* ---------- Match: tell nearby photographers ---------- */
+async function notifyNearby(id){
+  const km = S.mKm == null ? 100 : S.mKm;
+  if(!confirm("Send an app notification and email about this request to photographers within " + (km ? km + " km" : "India") + " who fit it and haven't quoted?")) return;
+  const { data, error } = await sb.rpc("admin_notify_nearby", { p_request: id, p_km: km });
+  if(error){ S.err = error.message; render(); return; }
+  S.note = "Told " + data.app + " photographer" + (data.app === 1 ? "" : "s") + " in the app and " + data.email + " by email" + (data.already ? " (" + data.already + " already told about this request)" : "") + ".";
+  render();
+}
+
+/* ---------- ID photos: load one photographer at a time, log it, 5-minute links ---------- */
+async function loadKycAll(){
+  const { data, error } = await sb.from("photographer_kyc").select("id,id_type,id_last4,front_path,back_path,selfie_path,status,note,submitted_at,reviewed_by,reviewed_at,files_deleted_at");
+  if(error){ S.kycErr = /photographer_kyc|does not exist|schema cache/i.test(error.message) ? "ID checks need the latest database update." : error.message; S.kycAll = {}; render(); return; }
+  S.kycAll = {}; (data || []).forEach(k => S.kycAll[k.id] = k);
+  S.kycUrls = S.kycUrls || {}; S.kycAsked = {};
+  try{ const r2 = await sb.from("photographer_identity").select("id,legal_name,business_name"); S.idName = {}; (r2.data || []).forEach(x => S.idName[x.id] = x); }catch(e){}
+  render();
+  if(can("id_docs")) deleteDueIdPhotos(true);
+}
+async function loadKycImgs(id){
+  S.kycAsked = S.kycAsked || {}; if(S.kycAsked[id]) return; S.kycAsked[id] = 1;
+  const k = (S.kycAll || {})[id]; if(!k) return;
+  const paths = [k.front_path, k.back_path, k.selfie_path].filter(Boolean); if(!paths.length) return;
+  try{ await sb.rpc("admin_log_id_view", { p_pg: id }); }catch(e){}
+  try{ const r = await sb.storage.from("kyc").createSignedUrls(paths, 300); (r.data || []).forEach(x => { if(x && x.path && x.signedUrl) S.kycUrls[x.path] = x.signedUrl; }); }catch(e){}
+  render();
+}
+
+/* ---------- 2-step login (authenticator app) ---------- */
+async function mfaGate(){
+  let st = null; try{ const r = await sb.rpc("staff_login_state"); st = r.data; }catch(e){}
+  if(!st || !st.mfa_required || st.aal === "aal2" || !sb.auth.mfa) return true;
+  const f = await sb.auth.mfa.listFactors(), totp = ((f.data && f.data.totp) || []).find(x => x.status === "verified");
+  S.view = "mfa"; S.mfa = totp ? { mode: "challenge", factorId: totp.id } : { mode: "enroll" }; render();
+  if(!totp) mfaEnroll(true);
+  return false;
+}
+async function mfaEnroll(gate){
+  if(!sb.auth.mfa){ S.err = "2-step login isn't available here."; render(); return; }
+  try{
+    const old = await sb.auth.mfa.listFactors(); for(const x of ((old.data && old.data.totp) || []).filter(x => x.status !== "verified")) await sb.auth.mfa.unenroll({ factorId: x.id });
+    const { data, error } = await sb.auth.mfa.enroll({ factorType: "totp", friendlyName: "SnapPro admin " + new Date().toISOString().slice(0, 10) });
+    if(error) throw error;
+    S.mfa = { mode: "enroll", factorId: data.id, qr: data.totp.qr_code, secret: data.totp.secret, gate: !!gate }; S.view = "mfa"; render();
+  }catch(e){ S.err = e.message || String(e); render(); }
+}
+async function mfaVerify(){
+  const code = ((el("mfaCode") || {}).value || "").replace(/\D/g, "");
+  if(code.length !== 6){ S.mfa.err = "Enter the 6-digit code from the app."; render(); return; }
+  const { error } = await sb.auth.mfa.challengeAndVerify({ factorId: S.mfa.factorId, code });
+  if(error){ S.mfa.err = "That code didn't work. Check the time on your phone and try the newest code."; render(); return; }
+  S.mfa = null; S.note = "2-step login is on for your account."; S.view = "loading"; render(); boot();
+}
+function vMfa(){
+  const m = S.mfa || {};
+  return `<div class="login"><div class="card" style="max-width:440px;margin:40px auto">
+    <div class="h2">${m.mode === "enroll" ? "Set up 2-step login" : "Enter your 6-digit code"}</div>
+    <div class="sm muted mt8">${m.mode === "enroll" ? "Scan this with Google Authenticator or Microsoft Authenticator, then type the 6-digit code it shows." : "Open your authenticator app and type the code for SnapPro."}</div>
+    ${m.mode === "enroll" && m.qr ? `<div class="center mt16"><img src="${esc(m.qr)}" alt="QR code" style="width:200px;height:200px;background:#fff;padding:8px;border-radius:12px"></div><div class="xs muted2 mt8 center">Can't scan? Enter this key: <span class="mono">${esc(m.secret || "")}</span></div>` : ""}
+    <input id="mfaCode" class="input mt16" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="123456" onkeydown="if(event.key==='Enter')mfaVerify()">
+    ${m.err ? `<div class="errbar mt8">${esc(m.err)}</div>` : ""}
+    <button class="btn primary block mt12" onclick="mfaVerify()">Continue</button>
+    <button class="btn block mt8" onclick="${m.gate || S.view === "mfa" && !S.me ? "sb.auth.signOut().then(()=>location.reload())" : "S.mfa=null;S.view='console';render()"}">${m.gate || !S.me ? "Log out" : "Cancel"}</button>
+  </div></div>`;
+}
+
+/* ---------- Home alerts ---------- */
+function opsAlertItems(k){
+  return [
+    [k.unquoted, "Requests with no quotes after 30 minutes", "Call nearby photographers or tell them in one tap", "goPage('match')", "bolt"],
+    [k.late_today, "Shoots running late", "Photographer not on the way, not arrived or running over", "goPage('today')", "clock"],
+    [k.deliveries_overdue, "Photos not delivered on time", "Their payout is waiting — call them", "goPage('today')", "cam"],
+    [k.support_urgent, "Urgent support cases", "Open cases marked urgent", "S.supF='open';goPage('support')", "alert"],
+    [k.support_open && !k.support_urgent ? k.support_open : 0, "Open support cases", "Customers and photographers waiting for an answer", "S.supF='open';goPage('support')", "mail"]
+  ];
+}
+
+/* commission and reminder dates aren't readable through the public key any more — staff get them here */
+async function mergePgPrivate(){
+  try{ const { data } = await sb.rpc("admin_pg_private"); const m = {}; (data || []).forEach(x => m[x.id] = x);
+    (S.photographers || []).forEach(p => { const x = m[p.id]; if(x){ p.commission_pct = x.commission_pct; p.reminded_at = x.reminded_at; p.earnings = x.earnings; } }); render(); }catch(e){}
 }
 
 /* ============================ render ========================== */
@@ -5331,7 +5568,7 @@ function render(){
     S.view==="newpw"   ? vNewPw()   :
     S.view==="code"    ? vCode()    :
     S.view==="denied"  ? vDenied()  :
-    S.view==="console" ? vConsole() + vDrill() + vUser360() + vPgDoc() + vBooking() + vChatView() + vNoteSheet() : vLogin();
+    S.view==="mfa" ? vMfa() : S.view==="console" ? vConsole() + vDrill() + vUser360() + vPgDoc() + vBooking() + vChatView() + vNoteSheet() : vLogin();
 
   try{ drawCharts(); }catch(e){ console.warn('charts', e); }
   try{ drawReportCharts(); }catch(e){ console.warn('report charts', e); }

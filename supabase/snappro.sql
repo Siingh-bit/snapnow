@@ -7793,7 +7793,7 @@ begin
       insert into public.push_outbox (user_id, kind, title, body, url, tag) values (r.id, 'broadcast', t, b, link, 'bc-' || to_char(now(), 'YYYYMMDDHH24MI'));
       a := a + 1;
     end if;
-    if 'email' = any(p_channels) and r.email is not null then
+    if 'email' = any(p_channels) and r.email is not null and coalesce((select marketing_ok from public.profiles where id = r.id), false) then
       if room > 0 then
         if public._send_email(r.email, t, public._email_shell(replace(replace(t, '<', ''), '>', ''),
           'Hi ' || replace(replace(coalesce(r.first, ''), '<', ''), '>', '') || ',<br><br>' || replace(replace(replace(b, '&', '&amp;'), '<', '&lt;'), E'\n', '<br>')
@@ -8288,7 +8288,9 @@ as $$ values
   ('money_actions', array['super_admin','admin']),
   ('finance',       array['super_admin']),
   ('insights',      array['super_admin']),
-  ('grow',          array['super_admin'])
+  ('grow',          array['super_admin']),
+  ('support',       array['super_admin','admin','manager']),
+  ('privacy',       array['super_admin'])
 $$;
 
 create table if not exists public.staff_access (
@@ -8804,6 +8806,638 @@ revoke all on function public.admin_match_request(uuid, int, boolean) from publi
 grant execute on function public.admin_match_request(uuid, int, boolean) to authenticated;
 -- <<< 8z3 match
 
+-- >>> 9a trust and privacy
+-- ============================================================
+-- 9a. SECURITY HARDENING + PRIVACY (DPDP ACT 2023 / DPDP RULES 2025) + OPERATIONS
+--     • Locks down what signed-out visitors and other users can read (only what a public page needs).
+--     • Consent records (account, ID check, marketing), "Download my data", 18+ only.
+--     • ID photos: deleted 30 days after the check, every staff view logged, 5-minute links.
+--     • Optional 2-step login for all staff (the owner switches it on).
+--     • Requests nobody quoted on, today's shoots, photo delivery (payout held until delivered),
+--       support cases, privacy incidents, and a morning summary email to the owner.
+-- ============================================================
+
+-- ---------- 1. lock-down: signed-out visitors only reach what public pages need ----------
+do $$
+declare t record; keep text[] := array['photographers','portfolio_media','reviews','city_geo','platform_settings'];
+begin
+  for t in select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind = 'r' loop
+    execute format('revoke truncate, references, trigger on public.%I from anon, authenticated', t.relname);
+    if not (t.relname = any(keep)) then execute format('revoke all on public.%I from anon', t.relname); end if;
+  end loop;
+end $$;
+
+-- photographers: money and internal columns are never readable through the website's key
+do $$
+declare cols text; hidden text[] := array['earnings','commission_pct','payout_account_id','approved_by','gear_verified_by','reminded_at'];
+begin
+  select string_agg(quote_ident(column_name), ', ' order by ordinal_position) into cols
+    from information_schema.columns where table_schema = 'public' and table_name = 'photographers' and not (column_name = any(hidden));
+  execute 'revoke select on public.photographers from anon, authenticated';
+  execute format('grant select (%s) on public.photographers to anon, authenticated', cols);
+end $$;
+
+-- reviews: signed-out visitors don't get the customer's account id
+revoke select on public.reviews from anon;
+grant select (id, booking_id, photographer_id, customer_name, stars, body, created_at) on public.reviews to anon;
+
+-- helper functions nobody outside needs to call
+do $$
+declare f text;
+begin
+  foreach f in array array['_has_upi(uuid)','is_blocked(uuid)','storage_free_bytes()','storage_quota(uuid)','storage_used(uuid)','_setting_bool(text, boolean)','_check_not_blocked()'] loop
+    begin execute 'revoke execute on function public.' || f || ' from anon'; exception when undefined_function then null; end;
+  end loop;
+end $$;
+
+-- the admin still needs commission and reminder dates — through a staff-only call
+create or replace function public.admin_pg_private()
+returns table (id uuid, commission_pct numeric, reminded_at timestamptz, earnings numeric)
+language sql stable security definer set search_path = public
+as $$ select g.id, case when public.staff_can('finance') then g.commission_pct end, g.reminded_at,
+             case when public.staff_can('money') then g.earnings end
+      from public.photographers g where public.staff_can('photographers') $$;
+revoke all on function public.admin_pg_private() from public, anon;
+grant execute on function public.admin_pg_private() to authenticated;
+
+-- ---------- 2. two-step login for staff (owner switches it on) ----------
+create or replace function public._aal_ok()
+returns boolean language sql stable security definer set search_path = public
+as $$ select not public._setting_bool('staff_2fa_required', false) or public.snappro_system()
+          or coalesce(nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'aal', '') = 'aal2' $$;
+
+create or replace function public._real_staff_role()
+returns text language sql stable security definer set search_path = public
+as $$ select role from public.staff where id = auth.uid() and status = 'active' and public._aal_ok() limit 1 $$;
+
+create or replace function public.is_owner()
+returns boolean language sql stable security definer set search_path = public
+as $$ select public._aal_ok() and exists (select 1 from public.staff s where s.id = auth.uid() and s.status = 'active' and public.is_owner_email(s.email)) $$;
+
+-- what the admin needs before the second step (works with just the password)
+create or replace function public.staff_login_state()
+returns jsonb language sql stable security definer set search_path = public
+as $$ select jsonb_build_object(
+    'is_staff', exists (select 1 from public.staff where id = auth.uid() and status = 'active'),
+    'mfa_required', public._setting_bool('staff_2fa_required', false),
+    'aal', coalesce(nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'aal', 'aal1')) $$;
+revoke all on function public.staff_login_state() from public, anon;
+grant execute on function public.staff_login_state() to authenticated;
+
+create or replace function public.admin_set_2fa_required(p_on boolean)
+returns void language plpgsql security definer set search_path = public
+as $$
+begin
+  if not public.is_owner() then raise exception 'Only the owner can change this.'; end if;
+  if p_on and coalesce(nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'aal', '') <> 'aal2' and not public.snappro_system() then
+    raise exception 'Set up 2-step login on your own account first (Privacy & security → Set up 2-step login), then switch this on.';
+  end if;
+  insert into public.platform_settings (key, value) values ('staff_2fa_required', to_jsonb(p_on))
+    on conflict (key) do update set value = excluded.value;
+  perform public._audit('staff_2fa_required', 'setting', 'staff_2fa_required', 'Two-step login', jsonb_build_object('on', p_on));
+end $$;
+revoke all on function public.admin_set_2fa_required(boolean) from public, anon;
+grant execute on function public.admin_set_2fa_required(boolean) to authenticated;
+
+-- ---------- 3. consent records (DPDP Act s.6) ----------
+insert into public.platform_settings (key, value) values ('privacy_version', '"2026-12-05"') on conflict (key) do nothing;
+alter table public.profiles add column if not exists marketing_ok boolean not null default false;
+create table if not exists public.consents (
+  id         bigserial primary key,
+  user_id    uuid not null,
+  purpose    text not null check (purpose in ('account','kyc','marketing')),
+  version    text not null,
+  granted    boolean not null,
+  adult      boolean,
+  source     text,
+  at         timestamptz not null default now()
+);
+create index if not exists idx_consents_user on public.consents(user_id, purpose, at desc);
+alter table public.consents enable row level security;
+drop policy if exists consents_own_read on public.consents;
+create policy consents_own_read on public.consents for select to authenticated using (user_id = auth.uid() or public.staff_can('privacy'));
+revoke insert, update, delete on public.consents from anon, authenticated;
+
+create or replace function public.record_consent(p_purpose text, p_granted boolean, p_adult boolean default null, p_source text default 'web')
+returns jsonb language plpgsql security definer set search_path = public
+as $$
+declare v text := coalesce(trim(both '"' from (select value::text from public.platform_settings where key = 'privacy_version')), '1');
+begin
+  if auth.uid() is null then raise exception 'Please log in again.'; end if;
+  if p_purpose not in ('account','kyc','marketing') then raise exception 'Unknown consent'; end if;
+  if p_purpose = 'account' and p_granted and p_adult is not true then raise exception 'SnapPro is only for people aged 18 or over.'; end if;
+  insert into public.consents (user_id, purpose, version, granted, adult, source) values (auth.uid(), p_purpose, v, p_granted, p_adult, left(p_source, 30));
+  if p_purpose = 'marketing' then
+    perform set_config('snappro.system', 'on', true);
+    update public.profiles set marketing_ok = p_granted where id = auth.uid();
+    perform set_config('snappro.system', 'off', true);
+  end if;
+  return public.my_consents();
+end $$;
+revoke all on function public.record_consent(text, boolean, boolean, text) from public, anon;
+grant execute on function public.record_consent(text, boolean, boolean, text) to authenticated;
+
+create or replace function public.my_consents()
+returns jsonb language sql stable security definer set search_path = public
+as $$
+  with v as (select coalesce(trim(both '"' from (select value::text from public.platform_settings where key = 'privacy_version')), '1') ver),
+       last as (select distinct on (purpose) purpose, granted, version, at from public.consents where user_id = auth.uid() order by purpose, at desc)
+  select jsonb_build_object('version', v.ver,
+    'needs_notice', not exists (select 1 from last where purpose = 'account' and granted and version = v.ver),
+    'marketing', coalesce((select granted from last where purpose = 'marketing'), false),
+    'kyc', coalesce((select granted from last where purpose = 'kyc'), false))
+  from v $$;
+revoke all on function public.my_consents() from public, anon;
+grant execute on function public.my_consents() to authenticated;
+
+-- the ID check needs its own consent (purpose: identity verification only)
+create or replace function public.kyc_consent_guard()
+returns trigger language plpgsql security definer set search_path = public
+as $$
+begin
+  if public.snappro_system() or auth.uid() is null or new.status is distinct from 'submitted' or (tg_op = 'UPDATE' and old.status = 'submitted') then return new; end if;
+  if not exists (select 1 from public.consents c where c.user_id = new.id and c.purpose = 'kyc' and c.granted and c.at > now() - interval '1 day') then
+    raise exception 'Please read how SnapPro uses your ID and tick “I agree” before sending it.';
+  end if;
+  return new;
+end $$;
+drop trigger if exists kyc_consent_guard on public.photographer_kyc;
+create trigger kyc_consent_guard before insert or update on public.photographer_kyc for each row execute function public.kyc_consent_guard();
+
+-- ---------- 4. "Download my data" (DPDP Act s.11) ----------
+create or replace function public.my_data_export()
+returns jsonb language plpgsql stable security definer set search_path = public
+as $$
+declare u uuid := auth.uid();
+begin
+  if u is null then raise exception 'Please log in again.'; end if;
+  return jsonb_build_object(
+    'exported_at', now(),
+    'about', 'Everything SnapPro stores about you. Questions: snappro.support@gmail.com',
+    'account', (select jsonb_build_object('email', email, 'created_at', created_at, 'last_sign_in_at', last_sign_in_at) from auth.users where id = u),
+    'profile', (select to_jsonb(p) - 'acq' - 'visitor_id' - 'status_by' from public.profiles p where id = u),
+    'photographer', (select to_jsonb(g) - 'approved_by' - 'gear_verified_by' from public.photographers g where id = u),
+    'name_as_on_id', (select to_jsonb(i) from public.photographer_identity i where id = u),
+    'id_check', (select jsonb_build_object('id_type', id_type, 'last_4', id_last4, 'status', status, 'submitted_at', submitted_at, 'checked_at', reviewed_at,
+                   'photos', case when files_deleted_at is null then 'kept until 30 days after the check' else 'deleted ' || files_deleted_at::date end)
+                 from public.photographer_kyc where id = u),
+    'payout_upi', (select upi_id from public.photographer_payout where id = u),
+    'refund_upi', (select upi_id from public.customer_upi where id = u),
+    'requests', (select coalesce(jsonb_agg(to_jsonb(r) order by r.created_at), '[]') from public.requests r where r.customer_id = u),
+    'quotes_sent', (select coalesce(jsonb_agg(to_jsonb(o) order by o.created_at), '[]') from public.offers o where o.photographer_id = u),
+    'bookings', (select coalesce(jsonb_agg(to_jsonb(b) - 'address' || jsonb_build_object('address', case when b.customer_id = u then b.address end) order by b.created_at), '[]')
+                   from public.bookings b where b.customer_id = u or b.photographer_id = u),
+    'payments', (select coalesce(jsonb_agg(jsonb_build_object('receipt', p.receipt_no, 'amount', p.amount, 'status', p.status, 'paid_at', p.paid_at, 'refunded', p.refunded_amount) order by p.created_at), '[]')
+                   from public.payments p join public.bookings b on b.id = p.booking_id where b.customer_id = u),
+    'reviews_written', (select coalesce(jsonb_agg(jsonb_build_object('stars', stars, 'text', body, 'at', created_at)), '[]') from public.reviews where customer_id = u),
+    'reviews_received', (select coalesce(jsonb_agg(jsonb_build_object('stars', stars, 'text', body, 'at', created_at)), '[]') from public.reviews where photographer_id = u),
+    'messages_sent', (select coalesce(jsonb_agg(jsonb_build_object('booking', m.booking_id, 'text', m.content, 'at', m.created_at) order by m.created_at), '[]') from public.messages m where m.sender_id = u),
+    'saved_photographers', (select coalesce(jsonb_agg(photographer_id), '[]') from public.saved_photographers where user_id = u),
+    'phones_with_notifications', (select count(*) from public.push_subscriptions where user_id = u),
+    'consents', (select coalesce(jsonb_agg(jsonb_build_object('purpose', purpose, 'granted', granted, 'version', version, 'at', at) order by at), '[]') from public.consents where user_id = u));
+end $$;
+revoke all on function public.my_data_export() from public, anon;
+grant execute on function public.my_data_export() to authenticated;
+
+-- ---------- 5. ID photos: 30-day retention, logged views ----------
+alter table public.photographer_kyc add column if not exists files_deleted_at timestamptz;
+insert into public.platform_settings (key, value) values ('kyc_photo_days', '30') on conflict (key) do nothing;
+create table if not exists public.id_view_log (
+  id              bigserial primary key,
+  staff_id        uuid,
+  staff_email     text,
+  photographer_id uuid,
+  at              timestamptz not null default now()
+);
+alter table public.id_view_log enable row level security;
+revoke all on public.id_view_log from anon, authenticated;
+
+create or replace function public.admin_log_id_view(p_pg uuid)
+returns void language plpgsql security definer set search_path = public
+as $$
+begin
+  if not public.staff_can('id_docs') then raise exception 'You don''t have access to ID documents.'; end if;
+  insert into public.id_view_log (staff_id, staff_email, photographer_id) select id, email, p_pg from public.staff where id = auth.uid();
+end $$;
+revoke all on function public.admin_log_id_view(uuid) from public, anon;
+grant execute on function public.admin_log_id_view(uuid) to authenticated;
+
+-- ID photos whose 30 days after the check are up (the admin deletes them from storage, then confirms)
+create or replace function public.admin_kyc_files_due()
+returns jsonb language sql stable security definer set search_path = public
+as $$
+  select coalesce(jsonb_agg(jsonb_build_object('id', k.id, 'paths', array_remove(array[k.front_path, k.back_path, k.selfie_path], null))), '[]')
+  from public.photographer_kyc k
+  where public.staff_can('id_docs') and k.files_deleted_at is null and k.status in ('verified','rejected')
+    and coalesce(k.reviewed_at, k.submitted_at) < now() - make_interval(days => coalesce(nullif((select value::text from public.platform_settings where key = 'kyc_photo_days'), '')::int, 30))
+    and coalesce(k.front_path, k.back_path, k.selfie_path) is not null
+$$;
+revoke all on function public.admin_kyc_files_due() from public, anon;
+grant execute on function public.admin_kyc_files_due() to authenticated;
+
+create or replace function public.admin_kyc_files_deleted(p_ids uuid[])
+returns int language plpgsql security definer set search_path = public
+as $$
+declare n int;
+begin
+  if not public.staff_can('id_docs') then raise exception 'You don''t have access to ID documents.'; end if;
+  perform set_config('snappro.system', 'on', true);
+  update public.photographer_kyc set front_path = null, back_path = null, selfie_path = null, files_deleted_at = now()
+   where id = any(p_ids) and files_deleted_at is null;
+  get diagnostics n = row_count;
+  perform set_config('snappro.system', 'off', true);
+  if n > 0 then perform public._audit('id_photos_deleted', 'kyc', null, null, jsonb_build_object('people', n)); end if;
+  return n;
+end $$;
+revoke all on function public.admin_kyc_files_deleted(uuid[]) from public, anon;
+grant execute on function public.admin_kyc_files_deleted(uuid[]) to authenticated;
+
+drop policy if exists "snappro kyc staff delete" on storage.objects;
+create policy "snappro kyc staff delete" on storage.objects for delete to authenticated
+  using (bucket_id = 'kyc' and public.staff_can('id_docs'));
+
+-- ---------- 6. photo delivery (payout waits for it) ----------
+alter table public.bookings add column if not exists delivery_due_at timestamptz,
+                            add column if not exists delivered_at    timestamptz,
+                            add column if not exists delivered_note  text;
+insert into public.platform_settings (key, value) values ('delivery_days', '7'), ('payout_needs_delivery', 'true') on conflict (key) do nothing;
+
+create or replace function public.booking_delivery_guard()
+returns trigger language plpgsql security definer set search_path = public
+as $$
+declare days int := coalesce(nullif((select value::text from public.platform_settings where key = 'delivery_days'), '')::int, 7);
+begin
+  if not public.snappro_system() and tg_op = 'UPDATE' then
+    new.delivered_at := old.delivered_at; new.delivered_note := old.delivered_note;
+    if new.status is not distinct from old.status then new.delivery_due_at := old.delivery_due_at; end if;
+  end if;
+  if new.status = 'completed' and (tg_op = 'INSERT' or old.status is distinct from 'completed') and new.delivery_due_at is null then
+    new.delivery_due_at := now() + make_interval(days => days);
+  end if;
+  return new;
+end $$;
+drop trigger if exists booking_delivery_guard on public.bookings;
+create trigger booking_delivery_guard before insert or update on public.bookings for each row execute function public.booking_delivery_guard();
+
+create or replace function public.booking_delivery_hold()
+returns trigger language plpgsql security definer set search_path = public
+as $$
+begin
+  if new.status = 'completed' and old.status is distinct from 'completed' and new.delivered_at is null
+     and public._setting_bool('payout_needs_delivery', true) and new.photographer_id is not null
+     and not exists (select 1 from public.payout_holds h where h.booking_id = new.id and h.released_at is null and h.reason like 'Waiting for the photos%') then
+    insert into public.payout_holds (photographer_id, booking_id, reason, held_by_email)
+    values (new.photographer_id, new.id, 'Waiting for the photos to be delivered (released automatically when the photographer marks them delivered)', 'SnapPro (automatic)');
+  end if;
+  return null;
+end $$;
+drop trigger if exists booking_delivery_hold on public.bookings;
+create trigger booking_delivery_hold after update of status on public.bookings for each row execute function public.booking_delivery_hold();
+
+-- the photographer (or staff allowed to handle payouts) marks the photos as delivered
+create or replace function public.mark_delivered(p_booking uuid, p_note text default null)
+returns jsonb language plpgsql security definer set search_path = public
+as $$
+declare b public.bookings; staff boolean := public.staff_can('money_actions');
+begin
+  select * into b from public.bookings where id = p_booking;
+  if not found then raise exception 'No such booking'; end if;
+  if b.photographer_id is distinct from auth.uid() and not staff then raise exception 'Only the photographer of this shoot can do this.'; end if;
+  if b.status <> 'completed' then raise exception 'Mark the shoot as complete first.'; end if;
+  if b.delivered_at is not null then return jsonb_build_object('delivered_at', b.delivered_at); end if;
+  perform set_config('snappro.system', 'on', true);
+  update public.bookings set delivered_at = now(), delivered_note = nullif(left(trim(coalesce(p_note, '')), 300), '') where id = p_booking;
+  update public.payout_holds set released_at = now(), released_by_email = 'SnapPro (photos delivered)'
+   where booking_id = p_booking and released_at is null and reason like 'Waiting for the photos%';
+  perform set_config('snappro.system', 'off', true);
+  begin
+    perform public._push(b.customer_id, 'booking', 'Your photos are ready', public._first(b.photographer_id) || ' has delivered the photos from your ' || public._cat_name(b.category) || ' shoot.',
+      '/app.html?open=booking&id=' || b.id, 'bk-' || b.id);
+  exception when others then null; end;
+  if staff then perform public._audit('marked_delivered', 'booking', p_booking::text, b.photographer_name, null); end if;
+  return jsonb_build_object('delivered_at', now());
+end $$;
+revoke all on function public.mark_delivered(uuid, text) from public, anon;
+grant execute on function public.mark_delivered(uuid, text) to authenticated;
+
+-- ---------- 7. requests nobody has quoted on → tell nearby photographers ----------
+create table if not exists public.request_nudges (
+  request_id      uuid not null references public.requests(id) on delete cascade,
+  photographer_id uuid not null,
+  at              timestamptz not null default now(),
+  primary key (request_id, photographer_id)
+);
+alter table public.request_nudges enable row level security;
+revoke all on public.request_nudges from anon, authenticated;
+
+create or replace function public.admin_notify_nearby(p_request uuid, p_km int default 100)
+returns jsonb language plpgsql security definer set search_path = public
+as $$
+declare r public.requests; m record; app int := 0; mail int := 0; skipped int := 0; room int; em text;
+begin
+  if not public.staff_can('cities') then raise exception 'You don''t have access to this. Ask the owner to allow it in Access.'; end if;
+  select * into r from public.requests where id = p_request;
+  if not found then raise exception 'No such request'; end if;
+  if r.status <> 'broadcasting' or r.expires_at <= now() then raise exception 'This request is closed.'; end if;
+  room := greatest(0, 280 - (select count(*) from public.email_log where sent_at > now() - interval '24 hours'));
+  for m in select * from public._match_rows(r, p_km, false) x
+            where x.does_category and x.does_service and x.gear_ok and x.quoted is null and not x.busy and x.approval_status = 'approved'
+            order by x.km nulls last limit 50 loop
+    if exists (select 1 from public.request_nudges n where n.request_id = r.id and n.photographer_id = m.id) then skipped := skipped + 1; continue; end if;
+    begin
+      perform public._push(m.id, 'request', 'A customer near you needs a ' || lower(public._cat_name(r.category)) || ' photographer',
+        coalesce(r.city, 'Your area') || ' · ' || public._when(r.start_at) || '. Send your price before it closes.', '/app.html?open=quote&id=' || r.id, 'req-' || r.id);
+      app := app + 1;
+    exception when others then null; end;
+    if room > 0 and m.email is not null then
+      if public._send_email(m.email, 'A customer in ' || coalesce(r.city, 'your area') || ' needs a photographer',
+           public._email_shell('New ' || public._cat_name(r.category) || ' shoot near you',
+             'Hi ' || replace(replace(split_part(coalesce(m.name, ''), ' ', 1), '<', ''), '>', '') || ',<br><br>A customer in ' || replace(replace(coalesce(r.city, 'your area'), '<', ''), '>', '')
+             || ' needs a ' || lower(public._cat_name(r.category)) || ' photographer — ' || public._when(r.start_at) || '. Open SnapPro and send your price before the request closes.',
+             'See the request', 'https://snappro.in/app.html?open=quote&id=' || r.id)) is not null then
+        mail := mail + 1; room := room - 1;
+      end if;
+    end if;
+    insert into public.request_nudges (request_id, photographer_id) values (r.id, m.id) on conflict do nothing;
+  end loop;
+  perform public._audit('photographers_nudged', 'request', r.id::text, public._cat_name(r.category) || ' · ' || coalesce(r.city, ''), jsonb_build_object('app', app, 'email', mail, 'km', p_km));
+  return jsonb_build_object('app', app, 'email', mail, 'already', skipped);
+end $$;
+revoke all on function public.admin_notify_nearby(uuid, int) from public, anon;
+grant execute on function public.admin_notify_nearby(uuid, int) to authenticated;
+
+-- ---------- 8. today's shoots + overdue photo deliveries ----------
+create or replace function public.admin_today()
+returns jsonb language plpgsql stable security definer set search_path = public
+as $$
+declare phones boolean := public.staff_can('cities') or public.staff_can('people');
+        d date := (now() at time zone 'Asia/Kolkata')::date;
+begin
+  if not public.staff_can('shoots') then raise exception 'You don''t have access to this. Ask the owner to allow it in Access.'; end if;
+  return jsonb_build_object(
+    'shoots', (select coalesce(jsonb_agg(z order by z.start_at), '[]') from (
+      select b.id, b.status, b.start_at, coalesce(b.duration_hrs, 2) hours, b.category, b.city, b.customer_id, b.customer_name, b.photographer_id, b.photographer_name,
+             case when phones then (select phone from public.profiles where id = b.customer_id) end customer_phone,
+             case when phones then (select phone from public.profiles where id = b.photographer_id) end photographer_phone,
+             case when b.status = 'confirmed' and b.start_at - interval '30 minutes' < now() then 'not_on_the_way'
+                  when b.status in ('confirmed','on_the_way') and b.start_at + interval '15 minutes' < now() then 'not_arrived'
+                  when b.status = 'shooting' and b.start_at + make_interval(hours => coalesce(b.duration_hrs, 2)) + interval '1 hour' < now() then 'not_finished'
+             end late
+      from public.bookings b
+      where b.status not in ('cancelled','pending_payment')
+        and ((b.start_at at time zone 'Asia/Kolkata')::date = d or b.status in ('on_the_way','arrived','shooting'))) z),
+    'deliveries', (select coalesce(jsonb_agg(z order by z.delivery_due_at), '[]') from (
+      select b.id, b.start_at, b.category, b.customer_id, b.customer_name, b.photographer_id, b.photographer_name, b.delivery_due_at,
+             case when phones then (select phone from public.profiles where id = b.photographer_id) end photographer_phone
+      from public.bookings b where b.status = 'completed' and b.delivered_at is null and b.delivery_due_at < now() + interval '1 day') z));
+end $$;
+revoke all on function public.admin_today() from public, anon;
+grant execute on function public.admin_today() to authenticated;
+
+-- ---------- 9. support cases ----------
+create table if not exists public.support_cases (
+  id          bigserial primary key,
+  user_id     uuid,
+  booking_id  uuid,
+  subject     text not null check (length(trim(subject)) between 3 and 200),
+  category    text not null default 'other' check (category in ('booking','payment','refund','photographer','customer','privacy','account','other')),
+  priority    text not null default 'normal' check (priority in ('normal','urgent')),
+  status      text not null default 'open' check (status in ('open','waiting','solved')),
+  channel     text not null default 'email' check (channel in ('email','whatsapp','call','app','other')),
+  created_by  text,
+  created_at  timestamptz not null default now(),
+  updated_at  timestamptz not null default now(),
+  solved_at   timestamptz,
+  due_by      timestamptz
+);
+create table if not exists public.support_notes (
+  id          bigserial primary key,
+  case_id     bigint not null references public.support_cases(id) on delete cascade,
+  staff_email text,
+  body        text not null check (length(trim(body)) between 1 and 2000),
+  at          timestamptz not null default now()
+);
+alter table public.support_cases enable row level security;
+alter table public.support_notes enable row level security;
+revoke all on public.support_cases, public.support_notes from anon, authenticated;
+
+create or replace function public.admin_support_list(p_status text default 'open')
+returns jsonb language sql stable security definer set search_path = public
+as $$
+  select coalesce(jsonb_agg(z order by (z.priority = 'urgent') desc, z.updated_at desc), '[]') from (
+    select c.*, p.name user_name, p.public_id user_pid, (select count(*) from public.support_notes n where n.case_id = c.id) notes,
+           (select n.body from public.support_notes n where n.case_id = c.id order by n.at desc limit 1) last_note
+    from public.support_cases c left join public.profiles p on p.id = c.user_id
+    where public.staff_can('support') and (p_status = 'all' or c.status = p_status or (p_status = 'open' and c.status = 'waiting'))
+      and (c.category <> 'privacy' or public.staff_can('privacy') or public.staff_can('people'))
+    order by c.updated_at desc limit 500) z
+$$;
+revoke all on function public.admin_support_list(text) from public, anon;
+grant execute on function public.admin_support_list(text) to authenticated;
+
+create or replace function public.admin_support_get(p_id bigint)
+returns jsonb language plpgsql stable security definer set search_path = public
+as $$
+begin
+  if not public.staff_can('support') then raise exception 'You don''t have access to this. Ask the owner to allow it in Access.'; end if;
+  return (select to_jsonb(c) || jsonb_build_object('user_name', p.name, 'user_pid', p.public_id,
+            'notes', (select coalesce(jsonb_agg(to_jsonb(n) order by n.at), '[]') from public.support_notes n where n.case_id = c.id))
+          from public.support_cases c left join public.profiles p on p.id = c.user_id where c.id = p_id);
+end $$;
+revoke all on function public.admin_support_get(bigint) from public, anon;
+grant execute on function public.admin_support_get(bigint) to authenticated;
+
+create or replace function public.admin_support_save(p jsonb)
+returns bigint language plpgsql security definer set search_path = public
+as $$
+declare me text; cid bigint := nullif(p->>'id', '')::bigint; st text := coalesce(p->>'status', 'open'); cat text := coalesce(p->>'category', 'other');
+begin
+  if not public.staff_can('support') then raise exception 'You don''t have access to this. Ask the owner to allow it in Access.'; end if;
+  select email into me from public.staff where id = auth.uid();
+  if cid is null then
+    insert into public.support_cases (user_id, booking_id, subject, category, priority, status, channel, created_by, due_by)
+    values (nullif(p->>'user_id', '')::uuid, nullif(p->>'booking_id', '')::uuid, trim(p->>'subject'), cat, coalesce(p->>'priority', 'normal'), st,
+            coalesce(p->>'channel', 'email'), me, case when cat = 'privacy' then now() + interval '30 days' end)
+    returning id into cid;
+    if coalesce(trim(p->>'note'), '') <> '' then insert into public.support_notes (case_id, staff_email, body) values (cid, me, trim(p->>'note')); end if;
+  else
+    update public.support_cases set
+      subject = coalesce(nullif(trim(p->>'subject'), ''), subject), category = coalesce(p->>'category', category), priority = coalesce(p->>'priority', priority),
+      status = st, channel = coalesce(p->>'channel', channel), updated_at = now(),
+      solved_at = case when st = 'solved' then coalesce(solved_at, now()) else null end
+    where id = cid;
+    if not found then raise exception 'No such case'; end if;
+  end if;
+  perform public._audit('support_case', 'case', cid::text, left(p->>'subject', 80), jsonb_build_object('status', st, 'category', cat));
+  return cid;
+end $$;
+revoke all on function public.admin_support_save(jsonb) from public, anon;
+grant execute on function public.admin_support_save(jsonb) to authenticated;
+
+create or replace function public.admin_support_note(p_case bigint, p_body text)
+returns void language plpgsql security definer set search_path = public
+as $$
+begin
+  if not public.staff_can('support') then raise exception 'You don''t have access to this. Ask the owner to allow it in Access.'; end if;
+  insert into public.support_notes (case_id, staff_email, body) select p_case, email, trim(p_body) from public.staff where id = auth.uid();
+  update public.support_cases set updated_at = now() where id = p_case;
+end $$;
+revoke all on function public.admin_support_note(bigint, text) from public, anon;
+grant execute on function public.admin_support_note(bigint, text) to authenticated;
+
+-- ---------- 10. privacy page: consents, ID photos, who looked, incidents ----------
+create table if not exists public.privacy_incidents (
+  id               bigserial primary key,
+  found_at         timestamptz not null default now(),
+  what             text not null,
+  data_affected    text,
+  people_affected  int,
+  board_told_at    timestamptz,
+  board_report_at  timestamptz,
+  people_told_at   timestamptz,
+  status           text not null default 'open' check (status in ('open','closed')),
+  notes            text,
+  created_by       text
+);
+alter table public.privacy_incidents enable row level security;
+revoke all on public.privacy_incidents from anon, authenticated;
+
+create or replace function public.admin_privacy()
+returns jsonb language plpgsql stable security definer set search_path = public
+as $$
+declare v text := coalesce(trim(both '"' from (select value::text from public.platform_settings where key = 'privacy_version')), '1');
+begin
+  if not public.staff_can('privacy') then raise exception 'You don''t have access to this. Ask the owner to allow it in Access.'; end if;
+  return jsonb_build_object(
+    'version', v,
+    'people', (select count(*) from public.profiles where name is distinct from 'Deleted user'),
+    'agreed_current', (select count(distinct user_id) from public.consents where purpose = 'account' and granted and version = v),
+    'marketing_yes', (select count(*) from public.profiles where marketing_ok),
+    'kyc_photos_kept', (select count(*) from public.photographer_kyc where files_deleted_at is null and coalesce(front_path, back_path, selfie_path) is not null),
+    'kyc_photos_due', (select count(*) from public.photographer_kyc k where k.files_deleted_at is null and k.status in ('verified','rejected')
+                          and coalesce(k.front_path, k.back_path, k.selfie_path) is not null
+                          and coalesce(k.reviewed_at, k.submitted_at) < now() - make_interval(days => coalesce(nullif((select value::text from public.platform_settings where key = 'kyc_photo_days'), '')::int, 30))),
+    'kyc_photos_deleted', (select count(*) from public.photographer_kyc where files_deleted_at is not null),
+    'kyc_days', coalesce(nullif((select value::text from public.platform_settings where key = 'kyc_photo_days'), '')::int, 30),
+    'aadhaar_kept', (select count(*) from public.photographer_kyc where id_type = 'aadhaar' and files_deleted_at is null and front_path is not null),
+    'id_views', (select coalesce(jsonb_agg(z order by z.at desc), '[]') from (select v.at, v.staff_email, g.display_name photographer, v.photographer_id
+                   from public.id_view_log v left join public.photographers g on g.id = v.photographer_id order by v.at desc limit 100) z),
+    'privacy_cases_open', (select count(*) from public.support_cases where category = 'privacy' and status <> 'solved'),
+    'mfa_required', public._setting_bool('staff_2fa_required', false),
+    'incidents', (select coalesce(jsonb_agg(to_jsonb(i) order by i.found_at desc), '[]') from public.privacy_incidents i));
+end $$;
+revoke all on function public.admin_privacy() from public, anon;
+grant execute on function public.admin_privacy() to authenticated;
+
+create or replace function public.admin_incident_save(p jsonb)
+returns bigint language plpgsql security definer set search_path = public
+as $$
+declare me text; iid bigint := nullif(p->>'id', '')::bigint;
+begin
+  if not public.staff_can('privacy') then raise exception 'You don''t have access to this. Ask the owner to allow it in Access.'; end if;
+  select email into me from public.staff where id = auth.uid();
+  if iid is null then
+    insert into public.privacy_incidents (what, data_affected, people_affected, notes, created_by)
+    values (trim(p->>'what'), p->>'data_affected', nullif(p->>'people_affected', '')::int, p->>'notes', me) returning id into iid;
+  else
+    update public.privacy_incidents set
+      board_told_at = case when (p->>'board_told')::boolean then coalesce(board_told_at, now()) else board_told_at end,
+      board_report_at = case when (p->>'board_report')::boolean then coalesce(board_report_at, now()) else board_report_at end,
+      people_told_at = case when (p->>'people_told')::boolean then coalesce(people_told_at, now()) else people_told_at end,
+      status = coalesce(p->>'status', status), notes = coalesce(p->>'notes', notes)
+    where id = iid;
+  end if;
+  perform public._audit('privacy_incident', 'incident', iid::text, left(p->>'what', 80), p - 'notes');
+  return iid;
+end $$;
+revoke all on function public.admin_incident_save(jsonb) from public, anon;
+grant execute on function public.admin_incident_save(jsonb) to authenticated;
+
+-- ---------- 11. Home: what needs someone right now (only what this person may work on) ----------
+create or replace function public.admin_todo()
+returns jsonb language plpgsql stable security definer set search_path = public
+as $$
+declare role text := public._real_staff_role(); money boolean := public.staff_can('money');
+begin
+  if role is null then raise exception 'Staff only'; end if;
+  return jsonb_build_object(
+    'photographers_pending', case when public.staff_can('photographers') then (select count(*) from public.photographers where approval_status = 'pending') end,
+    'kyc_submitted', case when public.staff_can('id_docs') then (select count(*) from public.photographer_kyc where status = 'submitted') end,
+    'reports_open', case when public.staff_can('safety') then (select count(*) from public.user_reports where status in ('open','reviewing')) end,
+    'refunds_due', case when money then (select count(*) from public.payments where refund_status in ('refund_due','refund_failed')) end,
+    'balances_due', case when money then (select count(*) from public.bookings where balance_status = 'due') end,
+    'payouts_due', case when money then public._owed_total('ready') end,
+    'now_open_requests', case when public.staff_can('shoots') then (select count(*) from public.requests where status = 'broadcasting' and expires_at > now()) end,
+    'unquoted', case when public.staff_can('cities') then (select count(*) from public.requests r where r.status = 'broadcasting' and r.expires_at > now()
+                  and r.created_at < now() - interval '30 minutes' and not exists (select 1 from public.offers o where o.request_id = r.id)) end,
+    'late_today', case when public.staff_can('shoots') then (select count(*) from public.bookings b where b.status in ('confirmed','on_the_way','shooting')
+                  and ((b.status = 'confirmed' and b.start_at - interval '30 minutes' < now()) or (b.status = 'on_the_way' and b.start_at + interval '15 minutes' < now())
+                       or (b.status = 'shooting' and b.start_at + make_interval(hours => coalesce(b.duration_hrs, 2)) + interval '1 hour' < now()))) end,
+    'deliveries_overdue', case when public.staff_can('shoots') then (select count(*) from public.bookings where status = 'completed' and delivered_at is null and delivery_due_at < now()) end,
+    'support_open', case when public.staff_can('support') then (select count(*) from public.support_cases where status <> 'solved') end,
+    'support_urgent', case when public.staff_can('support') then (select count(*) from public.support_cases where status <> 'solved' and priority = 'urgent') end,
+    'kyc_photos_due', case when public.staff_can('id_docs') then (select count(*) from public.photographer_kyc k where k.files_deleted_at is null and k.status in ('verified','rejected')
+                  and coalesce(k.front_path, k.back_path, k.selfie_path) is not null
+                  and coalesce(k.reviewed_at, k.submitted_at) < now() - make_interval(days => coalesce(nullif((select value::text from public.platform_settings where key = 'kyc_photo_days'), '')::int, 30))) end,
+    'role', role);
+end $$;
+revoke all on function public.admin_todo() from public, anon;
+grant execute on function public.admin_todo() to authenticated;
+
+-- ---------- 12. morning summary email to the owner (08:00 IST) + log housekeeping ----------
+create or replace function public.send_owner_digest()
+returns text language plpgsql security definer set search_path = public
+as $$
+declare d0 timestamptz := date_trunc('day', now() at time zone 'Asia/Kolkata') at time zone 'Asia/Kolkata'; d1 timestamptz; to_ text; body text; li text;
+begin
+  d1 := d0 - interval '1 day';
+  select email into to_ from public.staff where public.is_owner_email(email) and status = 'active' limit 1;
+  -- housekeeping: visit logs and app error reports older than 13 months (DPDP: keep logs at least a year, not forever)
+  delete from public.site_visits where day < (now() - interval '400 days')::date;
+  delete from public.client_errors where at < now() - interval '400 days';
+  if to_ is null then return 'no owner'; end if;
+  li := '<tr><td style="padding:6px 12px 6px 0;color:#6d655a">%s</td><td style="padding:6px 0;font-weight:700">%s</td></tr>';
+  body := '<table style="border-collapse:collapse;font-size:15px">'
+    || format(li, 'New customers', (select count(*) from public.profiles where role = 'customer' and created_at >= d1 and created_at < d0))
+    || format(li, 'New photographers', (select count(*) from public.photographers where created_at >= d1 and created_at < d0))
+    || format(li, 'Shoots posted', (select count(*) from public.requests where created_at >= d1 and created_at < d0))
+    || format(li, 'Quotes sent', (select count(*) from public.offers where created_at >= d1 and created_at < d0))
+    || format(li, 'Bookings', (select count(*) from public.bookings where created_at >= d1 and created_at < d0 and status <> 'pending_payment'))
+    || format(li, 'Money in', '₹' || to_char(coalesce((select sum(amount) from public.payments where status = 'paid' and paid_at >= d1 and paid_at < d0), 0), 'FM99,99,99,999'))
+    || format(li, 'Refunds', '₹' || to_char(coalesce((select sum(amount) from public.refunds where status in ('processed','pending','created') and created_at >= d1 and created_at < d0), 0), 'FM99,99,99,999'))
+    || '</table><p style="margin:18px 0 6px;font-weight:700">Needs you</p><table style="border-collapse:collapse;font-size:15px">'
+    || format(li, 'Photographers to approve', (select count(*) from public.photographers where approval_status = 'pending'))
+    || format(li, 'ID checks to do', (select count(*) from public.photographer_kyc where status = 'submitted'))
+    || format(li, 'Open requests with no quotes', (select count(*) from public.requests r where r.status = 'broadcasting' and r.expires_at > now() and not exists (select 1 from public.offers o where o.request_id = r.id)))
+    || format(li, 'Photo deliveries overdue', (select count(*) from public.bookings where status = 'completed' and delivered_at is null and delivery_due_at < now()))
+    || format(li, 'Refunds due', (select count(*) from public.payments where refund_status in ('refund_due','refund_failed')))
+    || format(li, 'Open support cases', (select count(*) from public.support_cases where status <> 'solved'))
+    || format(li, 'Reports to look at', (select count(*) from public.user_reports where status in ('open','reviewing')))
+    || '</table>';
+  perform public._send_email(to_, 'SnapPro yesterday — ' || to_char(d1 at time zone 'Asia/Kolkata', 'DD Mon'),
+    public._email_shell('Good morning', body, 'Open the admin', 'https://snappro.in/admin.html'));
+  return 'sent';
+end $$;
+revoke all on function public.send_owner_digest() from public, anon, authenticated;
+
+create or replace function public.admin_digest_now()
+returns text language plpgsql security definer set search_path = public
+as $$
+begin
+  if not public.is_owner() then raise exception 'Only the owner can do this.'; end if;
+  return public.send_owner_digest();
+end $$;
+revoke all on function public.admin_digest_now() from public, anon;
+grant execute on function public.admin_digest_now() to authenticated;
+
+do $$ begin
+  perform cron.unschedule('snappro-owner-digest');
+exception when others then null; end $$;
+do $$ begin
+  perform cron.schedule('snappro-owner-digest', '30 2 * * *', 'select public.send_owner_digest()');
+exception when others then raise notice 'pg_cron not available — use "Send the morning summary now" in the admin'; end $$;
+-- <<< 9a trust and privacy
+
 -- =====================================================================
 -- 9. ONE-OFF CLEAN-UP
 -- =====================================================================
@@ -8906,4 +9540,5 @@ select
   exists (select 1 from pg_proc where proname = 'admin_remind_customers')   as cust_remind_ready,
   exists (select 1 from pg_proc where proname = 'admin_access_set')   as access_ready,
   exists (select 1 from pg_proc where proname = 'admin_portfolio_exported')   as portfolio_export_ready,
-  exists (select 1 from pg_proc where proname = 'admin_match_request')   as match_ready;
+  exists (select 1 from pg_proc where proname = 'admin_match_request')   as match_ready,
+  exists (select 1 from pg_proc where proname = 'my_data_export')   as trust_ready;
